@@ -3544,6 +3544,7 @@ dependencies = [
  "dirs 7.0.0",
  "futures",
  "gpui-kit",
+ "http",
  "image",
  "jiff",
  "k8s-openapi",

@@ -375,6 +375,54 @@ fn resource_kind_name(token: &str) -> Option<ResourceKind> {
         "clusterrole" | "clusterroles" => ResourceKind::ClusterRoles,
         "role" | "roles" => ResourceKind::Roles,
         "rolebinding" | "rolebindings" => ResourceKind::RoleBindings,
+        "vs" | "virtualservice" | "virtualservices" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::VirtualServices)
+        }
+        "dr" | "destinationrule" | "destinationrules" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::DestinationRules)
+        }
+        "gw" | "gateway" | "gateways" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::Gateways)
+        }
+        "se" | "serviceentry" | "serviceentries" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::ServiceEntries)
+        }
+        "sidecar" | "sidecars" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::Sidecars)
+        }
+        "ef" | "envoyfilter" | "envoyfilters" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::EnvoyFilters)
+        }
+        "proxyconfig" | "proxyconfigs" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::ProxyConfigs)
+        }
+        "we" | "workloadentry" | "workloadentries" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::WorkloadEntries)
+        }
+        "wg" | "workloadgroup" | "workloadgroups" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::WorkloadGroups)
+        }
+        "ap" | "authorizationpolicy" | "authorizationpolicies" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::AuthorizationPolicies)
+        }
+        "pa" | "peerauthentication" | "peerauthentications" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::PeerAuthentications)
+        }
+        "ra" | "requestauthentication" | "requestauthentications" => ResourceKind::Istio(
+            crate::models::resources::catalog::IstioKind::RequestAuthentications,
+        ),
+        "telemetry" | "telemetries" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::Telemetries)
+        }
+        "wasmplugin" | "wasmplugins" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::WasmPlugins)
+        }
+        "tx" | "trafficextension" | "trafficextensions" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::TrafficExtensions)
+        }
+        "iop" | "istiooperator" | "istiooperators" => {
+            ResourceKind::Istio(crate::models::resources::catalog::IstioKind::IstioOperators)
+        }
         _ => {
             return catalog::builtin_kinds()
                 .iter()

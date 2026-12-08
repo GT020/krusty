@@ -6,6 +6,7 @@ use gpui_kit::{
     div, px,
 };
 
+use crate::models::resources::catalog::IstioKind;
 use crate::models::resources::resource::ResourceModel;
 use crate::models::{Item, ResourceKind};
 
@@ -231,6 +232,135 @@ fn columns(kind: ResourceKind) -> &'static [ColumnSpec] {
             spec("status", "Status", 100.0, Align::Left),
             AGE,
         ],
+        ResourceKind::Istio(istio_kind) => match istio_kind {
+            IstioKind::VirtualServices => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Hosts", 260.0, Align::Left),
+                spec("capacity", "Routes", 80.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::DestinationRules => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Host", 240.0, Align::Left),
+                spec("capacity", "Subsets", 80.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::Gateways => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Hosts", 240.0, Align::Left),
+                spec("capacity", "Servers", 80.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::ServiceEntries => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Hosts", 240.0, Align::Left),
+                spec("capacity", "Resolution", 110.0, Align::Left),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::Sidecars => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Workload selector", 240.0, Align::Left),
+                spec("capacity", "Egress", 80.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::EnvoyFilters => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Apply to", 200.0, Align::Left),
+                spec("capacity", "Patches", 80.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::ProxyConfigs => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Selector", 240.0, Align::Left),
+                spec("capacity", "Concurrency", 110.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::WorkloadEntries => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Address", 180.0, Align::Left),
+                spec("capacity", "Service account", 160.0, Align::Left),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::WorkloadGroups => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Service account", 180.0, Align::Left),
+                spec("capacity", "Ports", 80.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::AuthorizationPolicies => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Action", 110.0, Align::Left),
+                spec("capacity", "Rules", 80.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::PeerAuthentications => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "mTLS mode", 120.0, Align::Left),
+                spec("capacity", "Port overrides", 110.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::RequestAuthentications => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Issuers", 260.0, Align::Left),
+                spec("capacity", "JWT rules", 90.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::Telemetries => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Signals", 220.0, Align::Left),
+                spec("capacity", "Selector", 200.0, Align::Left),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::WasmPlugins => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Phase", 110.0, Align::Left),
+                spec("capacity", "URL", 260.0, Align::Left),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::TrafficExtensions => cols![
+                NAME,
+                NAMESPACE,
+                spec("version", "Targets", 260.0, Align::Left),
+                spec("capacity", "Phase", 110.0, Align::Left),
+                STATUS,
+                AGE,
+            ],
+            IstioKind::IstioOperators => cols![
+                spec("name", "Name", 300.0, Align::Left),
+                spec("version", "Profile", 130.0, Align::Left),
+                spec("capacity", "Components", 100.0, Align::Right),
+                STATUS,
+                AGE,
+            ],
+        },
         ResourceKind::Custom(_) => cols![
             NAME,
             NAMESPACE,
@@ -320,8 +450,14 @@ impl TableDelegate for ResourceTable {
         if col_ix == 0 {
             return div().child(text).into_any_element();
         }
-        let color = if key == "status" && !item.is_ok() {
-            cx.theme().danger
+        let color = if key == "status" {
+            if item.status == "warning" {
+                cx.theme().warning
+            } else if !item.is_ok() {
+                cx.theme().danger
+            } else {
+                cx.theme().muted_foreground
+            }
         } else {
             cx.theme().muted_foreground
         };

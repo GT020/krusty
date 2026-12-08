@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod detail;
 pub mod filter;
+pub mod istio;
 pub mod item;
 pub mod node;
 pub mod overview;

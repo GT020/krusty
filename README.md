@@ -11,6 +11,22 @@ krusty is a fast, native desktop UI for everyday Kubernetes work:
 - Live list and watch views for Pods, Deployments, DaemonSets, Jobs, Services,
   Ingresses, ConfigMaps, Secrets, PersistentVolumes, PersistentVolumeClaims, and
   Nodes.
+- Istio visibility for sidecar and ambient meshes: a mesh dashboard with control
+  plane health, ztunnel and waypoint status, namespace enrollment, and every
+  core Istio resource (VirtualServices, DestinationRules, Gateways,
+  ServiceEntries, Sidecars, EnvoyFilters, WorkloadEntries, WorkloadGroups,
+  AuthorizationPolicies, PeerAuthentications, RequestAuthentications, Telemetry,
+  WasmPlugins, TrafficExtensions, ProxyConfigs, and IstioOperators).
+- A namespace traffic graph on the Istio dashboard, driven by Prometheus. HTTP
+  request rates and ztunnel L4 connection rates are drawn as cross-namespace
+  flows, with ambient/sidecar enrollment and internal traffic shown per node.
+  Large meshes use a horizontally and vertically scrollable radial tree: traffic
+  sources sit on an inner ring and each source's destinations form a layered
+  subtree, keeping graphs with 100+ namespaces readable. Click a namespace node
+  to focus it: only its inbound and outbound flows stay highlighted, and all
+  unrelated nodes and edges are dimmed. Trackpad pinch zooms at the pointer;
+  Ctrl/Cmd + wheel is supported as a fallback, and two-finger scrolling pans the
+  graph in both directions.
 - Dedicated detail panes for every resource, including conditions, capacity,
   images, addresses, taints, labels, annotations, and the raw manifest.
 - Live CPU and memory charts in node and pod details when

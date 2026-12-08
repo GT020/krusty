@@ -9,6 +9,7 @@ description = "A native Kubernetes desktop client built with GPUI Kit"
 dirs = "7.0.0"
 futures = "0.3.34"
 gpui-kit = "0.8.0"
+http = "1.5.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 jiff = "0.2.38"
 k8s-openapi = { version = "0.28.0", features = ["v1_32"] }

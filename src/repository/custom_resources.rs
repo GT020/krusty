@@ -25,16 +25,21 @@ const BUILTIN_GROUPS: &[&str] = &[
     "coordination.k8s.io",
     "discovery.k8s.io",
     "events.k8s.io",
+    "extensions.istio.io",
     "flowcontrol.apiserver.k8s.io",
+    "install.istio.io",
     "internal.apiserver.k8s.io",
+    "networking.istio.io",
     "networking.k8s.io",
     "node.k8s.io",
     "policy",
     "rbac.authorization.k8s.io",
     "resource.k8s.io",
     "scheduling.k8s.io",
+    "security.istio.io",
     "storage.k8s.io",
     "storagemigration.k8s.io",
+    "telemetry.istio.io",
 ];
 
 /// Start a background scan and return a receiver for the result.

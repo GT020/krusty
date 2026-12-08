@@ -4,7 +4,8 @@ pub mod resources;
 pub mod shell;
 
 pub use resources::{
-    ClusterOverviewViewModel, NodesViewModel, PodsViewModel, ResourceListViewModel,
+    ClusterOverviewViewModel, IstioOverviewViewModel, IstioTrafficViewModel, NodesViewModel,
+    PodsViewModel, ResourceListViewModel,
 };
 
 use crate::models::{Item, NamespaceScope, ResourceFilter, ResourceKind, SnapshotPhase, WatchMode};

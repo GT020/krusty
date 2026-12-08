@@ -13,6 +13,7 @@ pub mod deployments;
 pub mod detail;
 pub mod detail_common;
 pub mod ingresses;
+pub mod istio;
 pub mod jobs;
 pub mod list;
 pub mod list_header;
@@ -54,6 +55,7 @@ fn kind_sections<T: 'static>(
         ResourceKind::Secrets => secrets::detail::sections(detail, cx),
         ResourceKind::ServiceAccounts => service_accounts::detail::sections(detail, cx),
         ResourceKind::Namespaces => namespaces::detail::sections(detail, cx),
+        ResourceKind::Istio(_) => istio::detail::sections(detail, cx),
         _ => Vec::new(),
     }
 }
@@ -81,7 +83,8 @@ pub fn render_detail<T: 'static>(
         | ResourceKind::ConfigMaps
         | ResourceKind::Secrets
         | ResourceKind::ServiceAccounts
-        | ResourceKind::Namespaces => {
+        | ResourceKind::Namespaces
+        | ResourceKind::Istio(_) => {
             render_resource_detail(state, view, compact, close, cx, |detail, cx| {
                 kind_sections(kind, detail, cx)
             })

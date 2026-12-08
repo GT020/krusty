@@ -11,6 +11,8 @@ use gpui_kit::{App, Context, Hsla};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum NavTarget {
     Overview,
+    Istio,
+    IstioTraffic,
     Resource(ResourceKind),
     Settings,
 }
@@ -19,6 +21,8 @@ impl NavTarget {
     pub fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
+            Self::Istio => "Istio Mesh",
+            Self::IstioTraffic => "Traffic Graph",
             Self::Resource(kind) => kind.label(),
             Self::Settings => "Settings",
         }
@@ -27,6 +31,8 @@ impl NavTarget {
     pub fn icon(self) -> IconName {
         match self {
             Self::Overview => IconName::LayoutDashboard,
+            Self::Istio => IconName::Radar,
+            Self::IstioTraffic => IconName::Share2,
             Self::Resource(kind) => kind.icon(),
             Self::Settings => IconName::Settings,
         }
@@ -34,7 +40,10 @@ impl NavTarget {
 
     /// Whether this target is a singleton tab like Settings.
     pub fn is_singleton(self) -> bool {
-        matches!(self, Self::Overview | Self::Settings)
+        matches!(
+            self,
+            Self::Overview | Self::Istio | Self::IstioTraffic | Self::Settings
+        )
     }
 }
 
