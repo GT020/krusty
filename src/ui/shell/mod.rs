@@ -18,6 +18,7 @@ use crate::ui::resources::node::NodesView;
 use crate::ui::resources::overview::OverviewView;
 use crate::ui::resources::pod::PodsView;
 use crate::ui::settings::custom_resources::CustomResourcesView;
+use crate::ui::settings::metrics::MetricsSettingsView;
 use crate::ui::settings::render_settings;
 use crate::ui::settings::theme::{self, AppearanceState};
 use crate::ui::shell::commands::{FocusNextGroup, MoveTabToOtherGroup, SplitRight, Unsplit};
@@ -177,6 +178,7 @@ pub struct Workspace {
     window_handle: AnyWindowHandle,
     command_input: Entity<InputState>,
     command_error: Option<String>,
+    metrics_settings: Entity<MetricsSettingsView>,
     custom_resources: Entity<CustomResourcesView>,
     _shell_subscription: Subscription,
     _command_subscription: Subscription,
@@ -260,6 +262,7 @@ impl Workspace {
                 InputEvent::Focus | InputEvent::Blur => {}
             },
         );
+        let metrics_settings = cx.new(|cx| MetricsSettingsView::new(window, cx));
         let custom_resources = cx.new(|_| CustomResourcesView::new());
         let custom_resources_subscription =
             cx.observe_global::<crate::ui::settings::custom_resources::CustomResourcesState>(
@@ -335,6 +338,7 @@ impl Workspace {
             window_handle: window.window_handle(),
             command_input,
             command_error: None,
+            metrics_settings,
             custom_resources,
             _shell_subscription: shell_subscription,
             _command_subscription: command_subscription,
@@ -1047,9 +1051,12 @@ impl Workspace {
             return render_empty_workspace(cx);
         };
         match tab.target() {
-            NavTarget::Settings => {
-                render_settings(cx, self.custom_resources.clone()).into_any_element()
-            }
+            NavTarget::Settings => render_settings(
+                cx,
+                self.metrics_settings.clone(),
+                self.custom_resources.clone(),
+            )
+            .into_any_element(),
             NavTarget::Overview
             | NavTarget::Istio
             | NavTarget::IstioTraffic
