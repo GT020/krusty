@@ -10,12 +10,15 @@ pub mod status_bar;
 use crate::cluster::ClusterState;
 use crate::models::kubectl::{self, KubectlAction, KubectlCommand};
 use crate::models::{NamespaceScope, ResourceKind};
+use crate::ui::resources::istio::overview::IstioOverviewView;
+use crate::ui::resources::istio::traffic::IstioTrafficView;
 use crate::ui::resources::list::ResourceListView;
 use crate::ui::resources::namespace_filter::NamespaceFilterEvent;
 use crate::ui::resources::node::NodesView;
 use crate::ui::resources::overview::OverviewView;
 use crate::ui::resources::pod::PodsView;
 use crate::ui::settings::custom_resources::CustomResourcesView;
+use crate::ui::settings::metrics::MetricsSettingsView;
 use crate::ui::settings::render_settings;
 use crate::ui::settings::theme::{self, AppearanceState};
 use crate::ui::shell::commands::{FocusNextGroup, MoveTabToOtherGroup, SplitRight, Unsplit};
@@ -62,6 +65,8 @@ const SESSION_FLUSH_DELAY: Duration = Duration::from_secs(1);
 /// when the tab closes, so two tabs of the same kind have separate state.
 enum WorkspacePane {
     Overview(Entity<OverviewView>),
+    Istio(Entity<IstioOverviewView>),
+    IstioTraffic(Entity<IstioTrafficView>),
     Pods(Entity<PodsView>),
     Nodes(Entity<NodesView>),
     List(Entity<ResourceListView>),
@@ -71,6 +76,8 @@ impl WorkspacePane {
     fn set_active(&self, active: bool, cx: &mut Context<Workspace>) {
         match self {
             Self::Overview(view) => view.update(cx, |view, cx| view.set_active(active, cx)),
+            Self::Istio(view) => view.update(cx, |view, cx| view.set_active(active, cx)),
+            Self::IstioTraffic(view) => view.update(cx, |view, cx| view.set_active(active, cx)),
             Self::Pods(view) => view.update(cx, |view, cx| view.set_active(active, cx)),
             Self::Nodes(view) => view.update(cx, |view, cx| view.set_active(active, cx)),
             Self::List(view) => view.update(cx, |view, cx| view.set_active(active, cx)),
@@ -82,13 +89,13 @@ impl WorkspacePane {
             Self::Pods(view) => view.update(cx, |view, cx| view.set_width_share(share, cx)),
             Self::Nodes(view) => view.update(cx, |view, cx| view.set_width_share(share, cx)),
             Self::List(view) => view.update(cx, |view, cx| view.set_width_share(share, cx)),
-            Self::Overview(_) => {}
+            Self::Overview(_) | Self::Istio(_) | Self::IstioTraffic(_) => {}
         }
     }
 
     fn scope_label(&self, cx: &App) -> Option<String> {
         match self {
-            Self::Overview(_) | Self::Nodes(_) => None,
+            Self::Overview(_) | Self::Istio(_) | Self::IstioTraffic(_) | Self::Nodes(_) => None,
             Self::Pods(view) => Some(view.read(cx).scope_label(cx)),
             Self::List(view) => Some(view.read(cx).scope_label(cx)),
         }
@@ -99,7 +106,7 @@ impl WorkspacePane {
         cx: &App,
     ) -> Option<Entity<crate::ui::resources::namespace_filter::NamespaceFilter>> {
         match self {
-            Self::Overview(_) | Self::Nodes(_) => None,
+            Self::Overview(_) | Self::Istio(_) | Self::IstioTraffic(_) | Self::Nodes(_) => None,
             Self::Pods(view) => Some(view.read(cx).namespace_filter().clone()),
             Self::List(view) => Some(view.read(cx).namespace_filter().clone()),
         }
@@ -107,7 +114,7 @@ impl WorkspacePane {
 
     fn set_scope(&self, scope: NamespaceScope, window: &mut Window, cx: &mut Context<Workspace>) {
         match self {
-            Self::Overview(_) | Self::Nodes(_) => {}
+            Self::Overview(_) | Self::Istio(_) | Self::IstioTraffic(_) | Self::Nodes(_) => {}
             Self::Pods(view) => view.update(cx, |view, cx| {
                 view.set_scope(scope, window, cx);
             }),
@@ -119,7 +126,7 @@ impl WorkspacePane {
 
     fn open_detail(&self, namespace: &str, name: &str, cx: &mut Context<Workspace>) {
         match self {
-            Self::Overview(_) => {}
+            Self::Overview(_) | Self::Istio(_) | Self::IstioTraffic(_) => {}
             Self::Pods(view) => view.update(cx, |view, cx| {
                 view.open_detail(namespace.to_string(), name.to_string(), cx);
             }),
@@ -150,6 +157,8 @@ impl WorkspacePane {
     fn element(&self) -> AnyElement {
         match self {
             Self::Overview(view) => view.clone().into_any_element(),
+            Self::Istio(view) => view.clone().into_any_element(),
+            Self::IstioTraffic(view) => view.clone().into_any_element(),
             Self::Pods(view) => view.clone().into_any_element(),
             Self::Nodes(view) => view.clone().into_any_element(),
             Self::List(view) => view.clone().into_any_element(),
@@ -169,6 +178,7 @@ pub struct Workspace {
     window_handle: AnyWindowHandle,
     command_input: Entity<InputState>,
     command_error: Option<String>,
+    metrics_settings: Entity<MetricsSettingsView>,
     custom_resources: Entity<CustomResourcesView>,
     _shell_subscription: Subscription,
     _command_subscription: Subscription,
@@ -252,6 +262,7 @@ impl Workspace {
                 InputEvent::Focus | InputEvent::Blur => {}
             },
         );
+        let metrics_settings = cx.new(|cx| MetricsSettingsView::new(window, cx));
         let custom_resources = cx.new(|_| CustomResourcesView::new());
         let custom_resources_subscription =
             cx.observe_global::<crate::ui::settings::custom_resources::CustomResourcesState>(
@@ -327,6 +338,7 @@ impl Workspace {
             window_handle: window.window_handle(),
             command_input,
             command_error: None,
+            metrics_settings,
             custom_resources,
             _shell_subscription: shell_subscription,
             _command_subscription: command_subscription,
@@ -612,6 +624,12 @@ impl Workspace {
         let pane = match tab.target() {
             NavTarget::Overview => {
                 WorkspacePane::Overview(cx.new(|cx| OverviewView::new(window, cx)))
+            }
+            NavTarget::Istio => {
+                WorkspacePane::Istio(cx.new(|cx| IstioOverviewView::new(window, cx)))
+            }
+            NavTarget::IstioTraffic => {
+                WorkspacePane::IstioTraffic(cx.new(|cx| IstioTrafficView::new(window, cx)))
             }
             NavTarget::Resource(ResourceKind::Pods) => {
                 WorkspacePane::Pods(cx.new(|cx| PodsView::new(scope, window, cx)))
@@ -1033,10 +1051,16 @@ impl Workspace {
             return render_empty_workspace(cx);
         };
         match tab.target() {
-            NavTarget::Settings => {
-                render_settings(cx, self.custom_resources.clone()).into_any_element()
-            }
-            NavTarget::Overview | NavTarget::Resource(_) => self
+            NavTarget::Settings => render_settings(
+                cx,
+                self.metrics_settings.clone(),
+                self.custom_resources.clone(),
+            )
+            .into_any_element(),
+            NavTarget::Overview
+            | NavTarget::Istio
+            | NavTarget::IstioTraffic
+            | NavTarget::Resource(_) => self
                 .panes
                 .get(&id)
                 .map(WorkspacePane::element)

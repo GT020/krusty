@@ -1,6 +1,7 @@
 //! Settings page: application preferences.
 
 pub mod custom_resources;
+pub mod metrics;
 pub mod theme;
 
 use self::theme::{AppearanceState, ThemePreference};
@@ -14,6 +15,7 @@ use gpui_kit::{Context, FontWeight, IntoElement, ParentElement as _, Styled as _
 
 pub fn render_settings(
     cx: &Context<crate::ui::Workspace>,
+    metrics: gpui_kit::Entity<metrics::MetricsSettingsView>,
     custom: gpui_kit::Entity<custom_resources::CustomResourcesView>,
 ) -> impl IntoElement {
     let preference = cx.global::<AppearanceState>().preference();
@@ -91,6 +93,27 @@ pub fn render_settings(
                                             }
                                         }),
                                 ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("Metrics exporter"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(
+                                            "Point the Istio traffic graph at a Prometheus-\
+                                             compatible exporter or keep automatic in-cluster \
+                                             discovery.",
+                                        ),
+                                )
+                                .child(metrics),
                         )
                         .child(
                             v_flex()

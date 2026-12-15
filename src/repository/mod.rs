@@ -2,6 +2,7 @@
 //! snapshots. UI threads never perform network I/O or mutate the store.
 
 pub mod custom_resources;
+pub mod prometheus;
 pub mod quantity;
 pub mod resources;
 pub mod retry;

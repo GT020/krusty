@@ -81,6 +81,8 @@ struct StoredTab {
 #[derive(Serialize, Deserialize)]
 enum StoredTarget {
     Overview,
+    Istio,
+    IstioTraffic,
     Resource(String),
     Custom(CustomResourceDef),
     Settings,
@@ -90,6 +92,8 @@ impl StoredTarget {
     fn from_nav(target: NavTarget) -> Option<Self> {
         match target {
             NavTarget::Overview => Some(Self::Overview),
+            NavTarget::Istio => Some(Self::Istio),
+            NavTarget::IstioTraffic => Some(Self::IstioTraffic),
             NavTarget::Settings => Some(Self::Settings),
             NavTarget::Resource(ResourceKind::Custom(index)) => {
                 catalog::custom_def(index).map(|def| Self::Custom(def.clone()))
@@ -101,6 +105,8 @@ impl StoredTarget {
     fn to_nav(&self) -> Option<NavTarget> {
         match self {
             Self::Overview => Some(NavTarget::Overview),
+            Self::Istio => Some(NavTarget::Istio),
+            Self::IstioTraffic => Some(NavTarget::IstioTraffic),
             Self::Settings => Some(NavTarget::Settings),
             Self::Resource(id) => ResourceKind::from_stable_id(id).map(NavTarget::Resource),
             Self::Custom(def) => catalog::custom_resource_entries()

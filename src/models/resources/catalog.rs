@@ -32,11 +32,173 @@ pub enum ResourceKind {
     ClusterRoles,
     Roles,
     RoleBindings,
+    Istio(IstioKind),
     Custom(u16),
 }
 
+/// Istio resources surfaced in the sidebar. They are all CRDs, so the store
+/// watches them through `DynamicObject` rather than `k8s-openapi` types.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum IstioKind {
+    VirtualServices,
+    DestinationRules,
+    Gateways,
+    ServiceEntries,
+    Sidecars,
+    EnvoyFilters,
+    ProxyConfigs,
+    WorkloadEntries,
+    WorkloadGroups,
+    AuthorizationPolicies,
+    PeerAuthentications,
+    RequestAuthentications,
+    Telemetries,
+    WasmPlugins,
+    TrafficExtensions,
+    IstioOperators,
+}
+
+impl IstioKind {
+    pub const ALL: [Self; 16] = [
+        Self::VirtualServices,
+        Self::DestinationRules,
+        Self::Gateways,
+        Self::ServiceEntries,
+        Self::Sidecars,
+        Self::EnvoyFilters,
+        Self::ProxyConfigs,
+        Self::WorkloadEntries,
+        Self::WorkloadGroups,
+        Self::AuthorizationPolicies,
+        Self::PeerAuthentications,
+        Self::RequestAuthentications,
+        Self::Telemetries,
+        Self::WasmPlugins,
+        Self::TrafficExtensions,
+        Self::IstioOperators,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VirtualServices => "VirtualServices",
+            Self::DestinationRules => "DestinationRules",
+            Self::Gateways => "Gateways",
+            Self::ServiceEntries => "ServiceEntries",
+            Self::Sidecars => "Sidecars",
+            Self::EnvoyFilters => "EnvoyFilters",
+            Self::ProxyConfigs => "ProxyConfigs",
+            Self::WorkloadEntries => "WorkloadEntries",
+            Self::WorkloadGroups => "WorkloadGroups",
+            Self::AuthorizationPolicies => "AuthorizationPolicies",
+            Self::PeerAuthentications => "PeerAuthentications",
+            Self::RequestAuthentications => "RequestAuthentications",
+            Self::Telemetries => "Telemetries",
+            Self::WasmPlugins => "WasmPlugins",
+            Self::TrafficExtensions => "TrafficExtensions",
+            Self::IstioOperators => "IstioOperators",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::VirtualServices => Icon::Route,
+            Self::DestinationRules => Icon::GitBranch,
+            Self::Gateways => Icon::Network,
+            Self::ServiceEntries => Icon::Globe,
+            Self::Sidecars => Icon::Boxes,
+            Self::EnvoyFilters => Icon::FileCode,
+            Self::ProxyConfigs => Icon::Settings2,
+            Self::WorkloadEntries => Icon::User,
+            Self::WorkloadGroups => Icon::Users,
+            Self::AuthorizationPolicies => Icon::ShieldCheck,
+            Self::PeerAuthentications => Icon::Lock,
+            Self::RequestAuthentications => Icon::KeyRound,
+            Self::Telemetries => Icon::Activity,
+            Self::WasmPlugins => Icon::Puzzle,
+            Self::TrafficExtensions => Icon::Waypoints,
+            Self::IstioOperators => Icon::Radar,
+        }
+    }
+
+    pub fn group(self) -> &'static str {
+        match self {
+            Self::VirtualServices
+            | Self::DestinationRules
+            | Self::Gateways
+            | Self::ServiceEntries
+            | Self::Sidecars
+            | Self::EnvoyFilters
+            | Self::ProxyConfigs
+            | Self::WorkloadEntries
+            | Self::WorkloadGroups => "networking.istio.io",
+            Self::AuthorizationPolicies
+            | Self::PeerAuthentications
+            | Self::RequestAuthentications => "security.istio.io",
+            Self::Telemetries => "telemetry.istio.io",
+            Self::WasmPlugins => "extensions.istio.io",
+            Self::TrafficExtensions => "extensions.istio.io",
+            Self::IstioOperators => "install.istio.io",
+        }
+    }
+
+    pub fn version(self) -> &'static str {
+        match self {
+            Self::EnvoyFilters | Self::IstioOperators => "v1alpha1",
+            Self::ProxyConfigs => "v1beta1",
+            Self::WasmPlugins | Self::TrafficExtensions => "v1alpha1",
+            _ => "v1",
+        }
+    }
+
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::VirtualServices => "VirtualService",
+            Self::DestinationRules => "DestinationRule",
+            Self::Gateways => "Gateway",
+            Self::ServiceEntries => "ServiceEntry",
+            Self::Sidecars => "Sidecar",
+            Self::EnvoyFilters => "EnvoyFilter",
+            Self::ProxyConfigs => "ProxyConfig",
+            Self::WorkloadEntries => "WorkloadEntry",
+            Self::WorkloadGroups => "WorkloadGroup",
+            Self::AuthorizationPolicies => "AuthorizationPolicy",
+            Self::PeerAuthentications => "PeerAuthentication",
+            Self::RequestAuthentications => "RequestAuthentication",
+            Self::Telemetries => "Telemetry",
+            Self::WasmPlugins => "WasmPlugin",
+            Self::TrafficExtensions => "TrafficExtension",
+            Self::IstioOperators => "IstioOperator",
+        }
+    }
+
+    pub fn plural(self) -> &'static str {
+        match self {
+            Self::VirtualServices => "virtualservices",
+            Self::DestinationRules => "destinationrules",
+            Self::Gateways => "gateways",
+            Self::ServiceEntries => "serviceentries",
+            Self::Sidecars => "sidecars",
+            Self::EnvoyFilters => "envoyfilters",
+            Self::ProxyConfigs => "proxyconfigs",
+            Self::WorkloadEntries => "workloadentries",
+            Self::WorkloadGroups => "workloadgroups",
+            Self::AuthorizationPolicies => "authorizationpolicies",
+            Self::PeerAuthentications => "peerauthentications",
+            Self::RequestAuthentications => "requestauthentications",
+            Self::Telemetries => "telemetries",
+            Self::WasmPlugins => "wasmplugins",
+            Self::TrafficExtensions => "trafficextensions",
+            Self::IstioOperators => "istiooperators",
+        }
+    }
+
+    pub fn namespaced(self) -> bool {
+        self != Self::IstioOperators
+    }
+}
+
 /// Every built-in kind, in the order used by persisted UI state.
-const BUILTIN_KINDS: [ResourceKind; 28] = [
+const BUILTIN_KINDS: [ResourceKind; 44] = [
     ResourceKind::Pods,
     ResourceKind::Deployments,
     ResourceKind::StatefulSets,
@@ -65,6 +227,22 @@ const BUILTIN_KINDS: [ResourceKind; 28] = [
     ResourceKind::ClusterRoles,
     ResourceKind::Roles,
     ResourceKind::RoleBindings,
+    ResourceKind::Istio(IstioKind::VirtualServices),
+    ResourceKind::Istio(IstioKind::DestinationRules),
+    ResourceKind::Istio(IstioKind::Gateways),
+    ResourceKind::Istio(IstioKind::ServiceEntries),
+    ResourceKind::Istio(IstioKind::Sidecars),
+    ResourceKind::Istio(IstioKind::EnvoyFilters),
+    ResourceKind::Istio(IstioKind::ProxyConfigs),
+    ResourceKind::Istio(IstioKind::WorkloadEntries),
+    ResourceKind::Istio(IstioKind::WorkloadGroups),
+    ResourceKind::Istio(IstioKind::AuthorizationPolicies),
+    ResourceKind::Istio(IstioKind::PeerAuthentications),
+    ResourceKind::Istio(IstioKind::RequestAuthentications),
+    ResourceKind::Istio(IstioKind::Telemetries),
+    ResourceKind::Istio(IstioKind::WasmPlugins),
+    ResourceKind::Istio(IstioKind::TrafficExtensions),
+    ResourceKind::Istio(IstioKind::IstioOperators),
 ];
 
 /// All built-in resource kinds known to the application.
@@ -103,6 +281,7 @@ impl ResourceKind {
             ResourceKind::ClusterRoles => "ClusterRoles",
             ResourceKind::Roles => "Roles",
             ResourceKind::RoleBindings => "RoleBindings",
+            ResourceKind::Istio(kind) => kind.label(),
             ResourceKind::Custom(index) => custom_def(index)
                 .map(|def| def.kind.as_str())
                 .unwrap_or("Custom"),
@@ -140,6 +319,7 @@ impl ResourceKind {
             ResourceKind::ClusterRoles => Icon::ShieldCheck,
             ResourceKind::Roles => Icon::Shield,
             ResourceKind::RoleBindings => Icon::Link,
+            ResourceKind::Istio(kind) => kind.icon(),
             ResourceKind::Custom(_) => Icon::Puzzle,
         }
     }
@@ -204,6 +384,13 @@ impl ResourceKind {
                     ResourceKind::RoleBindings,
                 ],
             ),
+            (
+                "Istio",
+                IstioKind::ALL
+                    .into_iter()
+                    .map(ResourceKind::Istio)
+                    .collect(),
+            ),
         ];
         let custom = custom_resource_entries();
         if !custom.is_empty() {
@@ -226,6 +413,7 @@ impl ResourceKind {
             | ResourceKind::PersistentVolumes
             | ResourceKind::StorageClasses
             | ResourceKind::ClusterRoles => false,
+            ResourceKind::Istio(kind) => kind.namespaced(),
             ResourceKind::Custom(index) => custom_def(index).is_some_and(|def| def.namespaced),
             _ => true,
         }
@@ -376,5 +564,18 @@ mod tests {
         assert_eq!(ResourceKind::Custom(0).stable_id(), None);
         assert_eq!(ResourceKind::from_stable_id("Custom"), None);
         assert_eq!(ResourceKind::from_stable_id("NotAKind"), None);
+    }
+
+    #[test]
+    fn istio_kinds_have_distinct_api_resources() {
+        let mut seen = std::collections::BTreeSet::new();
+        for kind in IstioKind::ALL {
+            assert!(
+                seen.insert((kind.group(), kind.version(), kind.plural())),
+                "{kind:?} duplicates another Istio API resource"
+            );
+            assert!(!kind.kind().is_empty());
+            assert!(!kind.label().is_empty());
+        }
     }
 }

@@ -1,4 +1,5 @@
 mod cluster;
+mod graph;
 mod logging;
 mod models;
 mod repository;
@@ -49,6 +50,7 @@ fn main() {
             );
 
             ui::settings::theme::init(cx);
+            ui::settings::metrics::init(cx);
             ui::settings::custom_resources::init(cx);
             repository::init(cx);
             let cluster_started = std::time::Instant::now();

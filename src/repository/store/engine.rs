@@ -31,7 +31,7 @@ use crate::repository::Subscription;
 use crate::repository::store::mapping::{
     cluster_role_item, config_map_item, cron_job_item, custom_item, daemon_set_item,
     deployment_item, endpoint_slice_item, endpoints_item, event_item,
-    horizontal_pod_autoscaler_item, ingress_item, job_item, lease_item, namespace_item,
+    horizontal_pod_autoscaler_item, ingress_item, istio_item, job_item, lease_item, namespace_item,
     network_policy_item, node_item, pod_disruption_budget_item, pod_item, pv_item, pvc_item,
     replica_set_item, replication_controller_item, role_binding_item, role_item, secret_item,
     service_account_item, service_item, stateful_set_item, storage_class_item,
@@ -564,7 +564,7 @@ async fn run_watch<K, F>(
                     Err(error) => {
                         let message = format!("Could not list resources: {error}");
                         let _ = events.send(StoreEvent::Error(scope.clone(), message));
-                        if is_forbidden(&error) {
+                        if is_unrecoverable(&error) {
                             return;
                         }
                         if !sleep_or_cancel(&mut cancel, RECONNECT_DELAY).await {
@@ -587,7 +587,7 @@ async fn run_watch<K, F>(
             Err(error) => {
                 let message = format!("Could not watch resources: {error}");
                 let _ = events.send(StoreEvent::WatchError(scope.clone(), message));
-                if is_forbidden(&error) {
+                if is_unrecoverable(&error) {
                     return;
                 }
                 if !sleep_or_cancel(&mut cancel, WATCH_DENIED_RETRY).await {
@@ -637,8 +637,8 @@ async fn run_watch<K, F>(
                         status.code == 410 || status.reason == "Expired" || status.reason == "Gone";
                     if relist {
                         tracing::debug!(code = status.code, "store: watch expired, relisting");
-                    } else if status.code == 403 {
-                        let message = format!("Watch error (403): {}", status.message);
+                    } else if status.code == 403 || status.code == 404 {
+                        let message = format!("Watch error ({}): {}", status.code, status.message);
                         let _ = events.send(StoreEvent::WatchError(scope.clone(), message));
                         return;
                     } else {
@@ -668,8 +668,8 @@ async fn run_watch<K, F>(
     }
 }
 
-fn is_forbidden(error: &kube::Error) -> bool {
-    matches!(error, kube::Error::Api(response) if response.code == 403)
+fn is_unrecoverable(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(response) if response.code == 403 || response.code == 404)
 }
 
 async fn sleep_or_cancel(cancel: &mut watch::Receiver<bool>, duration: Duration) -> bool {
@@ -967,6 +967,32 @@ pub(crate) fn spawn(
                 epoch,
                 global_watch,
                 custom_item,
+                make_api,
+            ))
+        }
+        ResourceKind::Istio(istio_kind) => {
+            let resource = ApiResource::from_gvk_with_plural(
+                &GroupVersionKind::gvk(istio_kind.group(), istio_kind.version(), istio_kind.kind()),
+                istio_kind.plural(),
+            );
+            let make_api = move |client: &Client, scope: &NamespaceScope| match scope {
+                NamespaceScope::All => Api::<DynamicObject>::all_with(client.clone(), &resource),
+                NamespaceScope::One(namespace) => {
+                    Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource)
+                }
+                NamespaceScope::Many(namespaces) => Api::<DynamicObject>::namespaced_with(
+                    client.clone(),
+                    namespaces.first().map(String::as_str).unwrap_or_default(),
+                    &resource,
+                ),
+            };
+            Some(spawn_typed(
+                kind,
+                client,
+                tokio,
+                epoch,
+                global_watch,
+                move |object: &DynamicObject| istio_item(istio_kind, object),
                 make_api,
             ))
         }

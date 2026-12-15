@@ -18,8 +18,10 @@ use k8s_openapi::api::rbac::v1::{ClusterRole, Role, RoleBinding};
 use k8s_openapi::api::storage::v1::StorageClass;
 use kube::ResourceExt;
 use kube::api::DynamicObject;
+use serde_json::Value;
 
 use crate::models::Item;
+use crate::models::resources::catalog::IstioKind;
 
 fn base_item<K>(object: &K) -> Item
 where
@@ -472,6 +474,236 @@ pub(crate) fn role_binding_item(binding: &RoleBinding) -> Item {
     item
 }
 
+fn json_array_len(value: Option<&Value>) -> usize {
+    value.and_then(Value::as_array).map(Vec::len).unwrap_or(0)
+}
+
+fn json_object_len(value: Option<&Value>) -> usize {
+    value
+        .and_then(Value::as_object)
+        .map(|map| map.len())
+        .unwrap_or(0)
+}
+
+fn json_str(value: Option<&Value>) -> &str {
+    value.and_then(Value::as_str).unwrap_or_default()
+}
+
+fn json_strings(value: Option<&Value>, key: &str) -> String {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    if key.is_empty() {
+                        item.as_str()
+                    } else {
+                        item.get(key).and_then(Value::as_str)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+fn json_nested_strings(value: Option<&Value>, key: &str) -> String {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .flat_map(|item| {
+                    item.get(key)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                })
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+fn json_scalar(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(value) => value.to_string(),
+    }
+}
+
+fn istio_labels(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_object)
+        .map(|labels| {
+            let mut pairs = labels
+                .iter()
+                .map(|(key, value)| format!("{key}={}", json_str(Some(value))))
+                .collect::<Vec<_>>();
+            pairs.sort();
+            pairs.join(", ")
+        })
+        .unwrap_or_default()
+}
+
+fn istio_status(object: &DynamicObject) -> String {
+    let Some(status) = object.data.get("status") else {
+        return "active".to_string();
+    };
+    if let Some(messages) = status.get("validationMessages").and_then(Value::as_array) {
+        let has_error = messages
+            .iter()
+            .any(|message| json_str(message.get("level")).eq_ignore_ascii_case("error"));
+        if has_error {
+            return "error".to_string();
+        }
+        if !messages.is_empty() {
+            return "warning".to_string();
+        }
+    }
+    if let Some(state) = status.get("status").and_then(Value::as_str) {
+        return state.to_lowercase();
+    }
+    if let Some(conditions) = status.get("conditions").and_then(Value::as_array) {
+        for condition in conditions {
+            if json_str(condition.get("type")) == "Ready"
+                && json_str(condition.get("status")) == "False"
+            {
+                return "notready".to_string();
+            }
+        }
+    }
+    "active".to_string()
+}
+
+pub(crate) fn istio_item(kind: IstioKind, object: &DynamicObject) -> Item {
+    let mut item = base_item(object);
+    item.status = istio_status(object);
+    let spec = object.data.get("spec");
+    let (version, capacity) = match kind {
+        IstioKind::VirtualServices => {
+            let routes = json_array_len(spec.and_then(|spec| spec.get("http")))
+                + json_array_len(spec.and_then(|spec| spec.get("tcp")))
+                + json_array_len(spec.and_then(|spec| spec.get("tls")));
+            (
+                json_strings(spec.and_then(|spec| spec.get("hosts")), ""),
+                routes.to_string(),
+            )
+        }
+        IstioKind::DestinationRules => (
+            json_str(spec.and_then(|spec| spec.get("host"))).to_string(),
+            json_array_len(spec.and_then(|spec| spec.get("subsets"))).to_string(),
+        ),
+        IstioKind::Gateways => (
+            json_nested_strings(spec.and_then(|spec| spec.get("servers")), "hosts"),
+            json_array_len(spec.and_then(|spec| spec.get("servers"))).to_string(),
+        ),
+        IstioKind::ServiceEntries => (
+            json_strings(spec.and_then(|spec| spec.get("hosts")), ""),
+            json_str(spec.and_then(|spec| spec.get("resolution"))).to_string(),
+        ),
+        IstioKind::Sidecars => (
+            istio_labels(
+                spec.and_then(|spec| spec.get("workloadSelector"))
+                    .and_then(|selector| selector.get("labels")),
+            ),
+            json_array_len(spec.and_then(|spec| spec.get("egress"))).to_string(),
+        ),
+        IstioKind::EnvoyFilters => (
+            json_str(
+                spec.and_then(|spec| spec.get("configPatches"))
+                    .and_then(Value::as_array)
+                    .and_then(|patches| patches.first())
+                    .and_then(|patch| patch.get("applyTo")),
+            )
+            .to_string(),
+            json_array_len(spec.and_then(|spec| spec.get("configPatches"))).to_string(),
+        ),
+        IstioKind::ProxyConfigs => (
+            istio_labels(
+                spec.and_then(|spec| spec.get("selector"))
+                    .and_then(|selector| selector.get("matchLabels")),
+            ),
+            json_scalar(spec.and_then(|spec| spec.get("concurrency"))),
+        ),
+        IstioKind::WorkloadEntries => (
+            json_str(spec.and_then(|spec| spec.get("address"))).to_string(),
+            json_str(spec.and_then(|spec| spec.get("serviceAccount"))).to_string(),
+        ),
+        IstioKind::WorkloadGroups => (
+            json_str(
+                spec.and_then(|spec| spec.get("template"))
+                    .and_then(|template| template.get("serviceAccount")),
+            )
+            .to_string(),
+            json_array_len(
+                spec.and_then(|spec| spec.get("template"))
+                    .and_then(|template| template.get("ports")),
+            )
+            .to_string(),
+        ),
+        IstioKind::AuthorizationPolicies => (
+            json_str(spec.and_then(|spec| spec.get("action"))).to_string(),
+            json_array_len(spec.and_then(|spec| spec.get("rules"))).to_string(),
+        ),
+        IstioKind::PeerAuthentications => (
+            json_str(
+                spec.and_then(|spec| spec.get("mtls"))
+                    .and_then(|mtls| mtls.get("mode")),
+            )
+            .to_string(),
+            json_array_len(spec.and_then(|spec| spec.get("portLevelMtls"))).to_string(),
+        ),
+        IstioKind::RequestAuthentications => (
+            json_strings(spec.and_then(|spec| spec.get("jwtRules")), "issuer"),
+            json_array_len(spec.and_then(|spec| spec.get("jwtRules"))).to_string(),
+        ),
+        IstioKind::Telemetries => {
+            let mut enabled = Vec::new();
+            for feature in ["metrics", "tracing", "accessLogging"] {
+                if json_array_len(spec.and_then(|spec| spec.get(feature))) > 0 {
+                    enabled.push(feature);
+                }
+            }
+            (
+                enabled.join(", "),
+                istio_labels(
+                    spec.and_then(|spec| spec.get("selector"))
+                        .and_then(|selector| selector.get("matchLabels")),
+                ),
+            )
+        }
+        IstioKind::WasmPlugins => (
+            json_str(spec.and_then(|spec| spec.get("phase"))).to_string(),
+            json_str(spec.and_then(|spec| spec.get("url"))).to_string(),
+        ),
+        IstioKind::TrafficExtensions => {
+            let targets = json_strings(spec.and_then(|spec| spec.get("targetRefs")), "name");
+            (
+                if targets.is_empty() {
+                    istio_labels(
+                        spec.and_then(|spec| spec.get("selector"))
+                            .and_then(|selector| selector.get("matchLabels")),
+                    )
+                } else {
+                    targets
+                },
+                json_str(spec.and_then(|spec| spec.get("phase"))).to_string(),
+            )
+        }
+        IstioKind::IstioOperators => (
+            json_str(spec.and_then(|spec| spec.get("profile"))).to_string(),
+            json_object_len(spec.and_then(|spec| spec.get("components"))).to_string(),
+        ),
+    };
+    item.version = version;
+    item.capacity = capacity;
+    item
+}
+
 pub(crate) fn custom_item(object: &DynamicObject) -> Item {
     let mut item = base_item(object);
     let Some(status) = object.data.get("status") else {
@@ -581,4 +813,87 @@ pub(crate) fn node_item(node: &Node) -> Item {
         .map(|info| info.kubelet_version.clone())
         .unwrap_or_default();
     item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn dynamic(value: serde_json::Value) -> DynamicObject {
+        serde_json::from_value(value).expect("dynamic object")
+    }
+
+    #[test]
+    fn summarizes_virtual_service_hosts_routes_and_validation_errors() {
+        let object = dynamic(json!({
+            "apiVersion": "networking.istio.io/v1",
+            "kind": "VirtualService",
+            "metadata": { "name": "reviews", "namespace": "bookinfo" },
+            "spec": {
+                "hosts": ["reviews", "reviews.bookinfo.svc.cluster.local"],
+                "http": [{}, {}]
+            },
+            "status": {
+                "validationMessages": [
+                    { "level": "Error", "message": "host not found" }
+                ]
+            }
+        }));
+
+        let item = istio_item(IstioKind::VirtualServices, &object);
+
+        assert_eq!(item.name, "reviews");
+        assert_eq!(item.namespace, "bookinfo");
+        assert_eq!(item.version, "reviews, reviews.bookinfo.svc.cluster.local");
+        assert_eq!(item.capacity, "2");
+        assert_eq!(item.status, "error");
+    }
+
+    #[test]
+    fn summarizes_gateway_server_hosts() {
+        let object = dynamic(json!({
+            "apiVersion": "networking.istio.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "bookinfo-gateway", "namespace": "bookinfo" },
+            "spec": {
+                "servers": [
+                    { "hosts": ["bookinfo.example.com", "*.example.com"] },
+                    { "hosts": ["internal.example.com"] }
+                ]
+            }
+        }));
+
+        let item = istio_item(IstioKind::Gateways, &object);
+
+        assert_eq!(
+            item.version,
+            "bookinfo.example.com, *.example.com, internal.example.com"
+        );
+        assert_eq!(item.capacity, "2");
+        assert_eq!(item.status, "active");
+    }
+
+    #[test]
+    fn summarizes_security_policy_fields() {
+        let authorization = dynamic(json!({
+            "apiVersion": "security.istio.io/v1",
+            "kind": "AuthorizationPolicy",
+            "metadata": { "name": "deny-all", "namespace": "default" },
+            "spec": { "action": "DENY", "rules": [{}, {}] }
+        }));
+        let peer = dynamic(json!({
+            "apiVersion": "security.istio.io/v1",
+            "kind": "PeerAuthentication",
+            "metadata": { "name": "default", "namespace": "default" },
+            "spec": { "mtls": { "mode": "STRICT" } }
+        }));
+
+        let authorization = istio_item(IstioKind::AuthorizationPolicies, &authorization);
+        let peer = istio_item(IstioKind::PeerAuthentications, &peer);
+
+        assert_eq!(authorization.version, "DENY");
+        assert_eq!(authorization.capacity, "2");
+        assert_eq!(peer.version, "STRICT");
+    }
 }

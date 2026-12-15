@@ -397,6 +397,12 @@ fn api_resource(kind: ResourceKind) -> ApiResource {
             "RoleBinding",
             "rolebindings",
         ),
+        ResourceKind::Istio(istio_kind) => {
+            return ApiResource::from_gvk_with_plural(
+                &GroupVersionKind::gvk(istio_kind.group(), istio_kind.version(), istio_kind.kind()),
+                istio_kind.plural(),
+            );
+        }
         ResourceKind::Custom(index) => match crate::models::resources::catalog::custom_def(index) {
             Some(def) => {
                 return ApiResource::from_gvk_with_plural(

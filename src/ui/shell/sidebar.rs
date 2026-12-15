@@ -67,6 +67,10 @@ pub fn render_sidebar(
             if index == 0 {
                 items.insert(0, nav_item(NavTarget::Overview, selected, &entity));
             }
+            if label == "Istio" {
+                items.insert(0, nav_item(NavTarget::Istio, selected, &entity));
+                items.insert(1, nav_item(NavTarget::IstioTraffic, selected, &entity));
+            }
             SidebarGroup::new(label).children(items)
         })
         .chain(std::iter::once(
