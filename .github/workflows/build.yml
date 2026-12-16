@@ -90,6 +90,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Cache Flatpak Cargo sources
+        id: flatpak-cargo-cache
+        uses: actions/cache@v4
+        with:
+          path: packaging/flatpak/cargo-sources.json
+          key: flatpak-cargo-sources-${{ hashFiles('Cargo.lock') }}
+
+      - name: Cache Flatpak SDK and runtimes
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/share/flatpak
+            ~/.cache/flatpak
+          key: flatpak-${{ matrix.arch }}-${{ hashFiles('packaging/flatpak/io.github.GT020.Krusty.yml') }}
+          restore-keys: |
+            flatpak-${{ matrix.arch }}-
+
       - name: Install Flatpak tooling
         run: |
           sudo apt-get update
@@ -101,6 +118,7 @@ jobs:
             https://dl.flathub.org/repo/flathub.flatpakrepo
 
       - name: Generate Cargo sources
+        if: steps.flatpak-cargo-cache.outputs.cache-hit != 'true'
         run: |
           python3 -m venv /tmp/flatpak-cargo
           /tmp/flatpak-cargo/bin/pip install --quiet \
@@ -134,23 +152,30 @@ jobs:
 
   macos:
     name: macOS DMG (arm64)
-    runs-on: macos-15
+    # GitHub-hosted arm64 macOS runners are frequently capacity-cancelled
+    # before starting; build the arm64 target on the Intel runner instead.
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
         with:
-          key: arm64
+          key: macos-arm64-cross
 
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target aarch64-apple-darwin
 
       - name: Package
+        env:
+          ARCH: arm64
+          BIN: target/aarch64-apple-darwin/release/krusty
         run: ./scripts/package-macos.sh
 
       - name: Upload DMG
