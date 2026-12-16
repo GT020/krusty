@@ -85,6 +85,10 @@ impl KubeObjectStoreHandle {
         self.snapshots.subscribe()
     }
 
+    pub(crate) fn current_snapshot(&self) -> Arc<StoreSnapshot> {
+        self.snapshots.borrow().clone()
+    }
+
     pub(crate) fn subscribe(
         &self,
         scope: NamespaceScope,

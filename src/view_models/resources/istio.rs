@@ -524,49 +524,105 @@ impl IstioTrafficViewModel {
             return;
         };
         let tokio_handle = state.tokio();
-        let source = match cx.global::<MetricsState>().source() {
-            Ok(source) => source,
-            Err(error) => {
-                self.loading = false;
-                self.error = Some(error);
-                return;
-            }
-        };
+        let sources = cx.global::<MetricsState>().sources();
+        if sources.is_empty() {
+            self.loading = false;
+            self.error = Some(
+                "No Prometheus metrics sources are enabled. Enable the default source or add an exporter in Settings."
+                    .to_string(),
+            );
+            return;
+        }
         let (cancel, mut cancel_rx) = watch::channel(false);
         self.graph_cancel = Some(cancel);
 
         cx.spawn(async move |this, cx| {
             let discover_client = client.clone();
-            let endpoint = tokio::select! {
+            let (endpoints, resolve_errors) = tokio::select! {
                 _ = cancel_rx.changed() => return,
-                result = tokio_handle.spawn(async move { prometheus::resolve(&discover_client, &source).await }) => {
-                    match result {
-                        Ok(result) => result,
-                        Err(error) => Err(format!("Metrics endpoint resolution task failed: {error}")),
-                    }
-                }
-            };
-            let endpoint = match endpoint {
-                Ok(endpoint) => endpoint,
-                Err(error) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.loading = false;
-                        if this.error.is_none() {
-                            this.error = Some(error);
+                result = tokio_handle.spawn(async move {
+                    let mut endpoints = Vec::new();
+                    let mut errors = Vec::new();
+                    for source in sources {
+                        match prometheus::resolve(&discover_client, &source).await {
+                            Ok(endpoint) => {
+                                if !endpoints.contains(&endpoint) {
+                                    endpoints.push(endpoint);
+                                }
+                            }
+                            Err(error) => {
+                                errors.push(format!("{}: {error}", source.label()));
+                            }
                         }
-                        cx.notify();
-                    });
-                    return;
-                }
+                    }
+                    (endpoints, errors)
+                }) => match result {
+                    Ok(result) => result,
+                    Err(error) => (
+                        Vec::new(),
+                        vec![format!("Metrics endpoint resolution task failed: {error}")],
+                    ),
+                },
             };
+            if endpoints.is_empty() {
+                let message = if resolve_errors.is_empty() {
+                    "No Prometheus metrics sources are enabled.".to_string()
+                } else {
+                    resolve_errors.join("; ")
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.loading = false;
+                    if this.error.is_none() {
+                        this.error = Some(message);
+                    }
+                    cx.notify();
+                });
+                return;
+            }
+            if !resolve_errors.is_empty() {
+                tracing::warn!(
+                    errors = %resolve_errors.join("; "),
+                    "metrics: some configured sources could not be resolved"
+                );
+            }
 
             loop {
                 let query_client = client.clone();
-                let query_endpoint = endpoint.clone();
+                let query_endpoints = endpoints.clone();
                 let result = tokio::select! {
                     _ = cancel_rx.changed() => break,
                     result = tokio_handle.spawn(async move {
-                        prometheus::query_traffic(&query_client, &query_endpoint).await
+                        let queries = query_endpoints.into_iter().map(|endpoint| {
+                            let client = query_client.clone();
+                            async move {
+                                let label = endpoint.label();
+                                let result = prometheus::query_traffic(&client, &endpoint).await;
+                                (label, result)
+                            }
+                        });
+                        let mut merged = RawTelemetry::default();
+                        let mut errors = Vec::new();
+                        let mut succeeded = 0usize;
+                        for (label, result) in futures::future::join_all(queries).await {
+                            match result {
+                                Ok(telemetry) => {
+                                    succeeded += 1;
+                                    merged.merge(telemetry);
+                                }
+                                Err(error) => errors.push(format!("{label}: {error}")),
+                            }
+                        }
+                        if succeeded == 0 {
+                            Err(errors.join("; "))
+                        } else {
+                            if !errors.is_empty() {
+                                tracing::warn!(
+                                    errors = %errors.join("; "),
+                                    "metrics: some configured sources failed to query"
+                                );
+                            }
+                            Ok(merged)
+                        }
                     }) => match result {
                         Ok(result) => result,
                         Err(error) => Err(format!("Prometheus query task failed: {error}")),

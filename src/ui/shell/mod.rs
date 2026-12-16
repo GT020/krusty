@@ -20,6 +20,7 @@ use crate::ui::resources::pod::PodsView;
 use crate::ui::settings::custom_resources::CustomResourcesView;
 use crate::ui::settings::metrics::MetricsSettingsView;
 use crate::ui::settings::render_settings;
+use crate::ui::settings::resource_status::ResourceStatusView;
 use crate::ui::settings::theme::{self, AppearanceState};
 use crate::ui::shell::commands::{FocusNextGroup, MoveTabToOtherGroup, SplitRight, Unsplit};
 use crate::ui::shell::nav::NavTarget;
@@ -179,6 +180,7 @@ pub struct Workspace {
     command_input: Entity<InputState>,
     command_error: Option<String>,
     metrics_settings: Entity<MetricsSettingsView>,
+    resource_status: Entity<ResourceStatusView>,
     custom_resources: Entity<CustomResourcesView>,
     _shell_subscription: Subscription,
     _command_subscription: Subscription,
@@ -263,6 +265,7 @@ impl Workspace {
             },
         );
         let metrics_settings = cx.new(|cx| MetricsSettingsView::new(window, cx));
+        let resource_status = cx.new(ResourceStatusView::new);
         let custom_resources = cx.new(|_| CustomResourcesView::new());
         let custom_resources_subscription =
             cx.observe_global::<crate::ui::settings::custom_resources::CustomResourcesState>(
@@ -339,6 +342,7 @@ impl Workspace {
             command_input,
             command_error: None,
             metrics_settings,
+            resource_status,
             custom_resources,
             _shell_subscription: shell_subscription,
             _command_subscription: command_subscription,
@@ -1054,6 +1058,7 @@ impl Workspace {
             NavTarget::Settings => render_settings(
                 cx,
                 self.metrics_settings.clone(),
+                self.resource_status.clone(),
                 self.custom_resources.clone(),
             )
             .into_any_element(),

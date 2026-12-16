@@ -28,6 +28,15 @@ impl RawTelemetry {
     pub fn is_empty(&self) -> bool {
         self.http.is_empty() && self.tcp.is_empty() && self.latency.is_empty()
     }
+
+    pub fn merge(&mut self, other: Self) {
+        self.http.extend(other.http);
+        self.tcp.extend(other.tcp);
+        self.latency.extend(other.latency);
+        if self.window.is_empty() {
+            self.window = other.window;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

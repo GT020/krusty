@@ -1,4 +1,7 @@
-//! Metrics exporter preference for the Istio traffic graph.
+//! Metrics exporter preferences for the Istio traffic graph.
+//!
+//! The default source auto-discovers in-cluster Prometheus. Users can also add
+//! multiple Prometheus-compatible exporters and query them together.
 
 use std::path::PathBuf;
 
@@ -6,7 +9,7 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
+    Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit::{
@@ -19,11 +22,64 @@ use crate::repository::prometheus::{self, MetricsSource};
 
 const METRICS_FILE: &str = "metrics.json";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Saved metrics configuration.
+///
+/// `default_enabled` controls the built-in auto-discovery source. `exporters`
+/// holds additional Prometheus-compatible URLs or in-cluster service
+/// references (`namespace/service:port`), all queried together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredMetricsSettings")]
 pub struct MetricsSettings {
-    /// Empty means auto-discover in-cluster Prometheus.
+    pub default_enabled: bool,
+    pub exporters: Vec<String>,
+}
+
+impl Default for MetricsSettings {
+    fn default() -> Self {
+        Self {
+            default_enabled: true,
+            exporters: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StoredMetricsSettings {
     #[serde(default)]
-    pub exporter: String,
+    default_enabled: Option<bool>,
+    #[serde(default)]
+    exporters: Vec<String>,
+    /// Legacy single-exporter field from earlier versions.
+    #[serde(default)]
+    exporter: String,
+}
+
+impl From<StoredMetricsSettings> for MetricsSettings {
+    fn from(stored: StoredMetricsSettings) -> Self {
+        let legacy = stored.exporter.trim().to_string();
+        let has_legacy = !legacy.is_empty();
+        let default_enabled = stored.default_enabled.unwrap_or(!has_legacy);
+        let mut exporters = Vec::new();
+        if has_legacy {
+            push_unique(&mut exporters, legacy);
+        }
+        for exporter in stored.exporters {
+            let exporter = exporter.trim();
+            if !exporter.is_empty() {
+                push_unique(&mut exporters, exporter.to_string());
+            }
+        }
+        Self {
+            default_enabled,
+            exporters,
+        }
+    }
+}
+
+fn push_unique(values: &mut Vec<String>, value: String) {
+    if !values.contains(&value) {
+        values.push(value);
+    }
 }
 
 #[derive(Clone)]
@@ -39,28 +95,57 @@ impl MetricsState {
         &self.settings
     }
 
-    /// Bumped whenever the exporter changes; view-models use it to requery.
+    /// Bumped whenever metrics configuration changes; view-models use it to
+    /// requery all configured sources.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
-    pub fn source(&self) -> Result<MetricsSource, String> {
-        prometheus::parse_source(&self.settings.exporter)
+    /// Active sources in query order: optional default auto-discovery first,
+    /// then each validated additional exporter. Invalid saved entries are
+    /// skipped so one bad legacy value cannot disable the rest.
+    pub fn sources(&self) -> Vec<MetricsSource> {
+        let mut sources = Vec::new();
+        if self.settings.default_enabled {
+            sources.push(MetricsSource::Auto);
+        }
+        for raw in &self.settings.exporters {
+            match prometheus::parse_source(raw) {
+                Ok(MetricsSource::Auto) => {}
+                Ok(source) => {
+                    if !sources.contains(&source) {
+                        sources.push(source);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(exporter = %raw, %error, "ui: ignoring invalid metrics exporter");
+                }
+            }
+        }
+        sources
+    }
+
+    pub fn source_labels(&self) -> Vec<String> {
+        self.sources().iter().map(MetricsSource::label).collect()
     }
 
     pub fn source_label(&self) -> String {
-        self.source()
-            .map(|source| source.label())
-            .unwrap_or_else(|_| self.settings.exporter.clone())
+        let labels = self.source_labels();
+        if labels.is_empty() {
+            "no metrics sources enabled".to_string()
+        } else {
+            labels.join(", ")
+        }
     }
 }
 
-/// Load the saved exporter before the first window opens.
+/// Load saved metrics configuration before the first window opens.
 pub fn init(cx: &mut App) {
     let settings = MetricsSettings::load();
     tracing::debug!(
-        exporter = %settings.exporter,
-        "ui: metrics exporter loaded"
+        default_enabled = settings.default_enabled,
+        exporters = settings.exporters.len(),
+        "ui: metrics settings loaded"
     );
     cx.set_global(MetricsState {
         settings,
@@ -68,34 +153,72 @@ pub fn init(cx: &mut App) {
     });
 }
 
-/// Validate, persist, and publish a new exporter setting.
-pub fn set_exporter(cx: &mut App, raw: &str) -> Result<(), String> {
+fn normalize_exporter(raw: &str) -> Result<String, String> {
     let source = prometheus::parse_source(raw)?;
-    let exporter = match source {
-        MetricsSource::Auto => String::new(),
-        MetricsSource::Url(url) => url,
-        MetricsSource::Service {
-            namespace,
-            name,
-            port,
-        } => format!("{namespace}/{name}:{port}"),
-    };
-    let settings = MetricsSettings { exporter };
+    if source == MetricsSource::Auto {
+        return Err("Enter a Prometheus URL or namespace/service:port.".to_string());
+    }
+    Ok(source.config_string())
+}
 
+fn publish(cx: &mut App, settings: MetricsSettings, description: &str) -> Result<(), String> {
     if cx.global::<MetricsState>().settings() == &settings {
         return Ok(());
     }
-
     settings.save();
-    let label = prometheus::parse_source(&settings.exporter)
-        .map(|source| source.label())
-        .unwrap_or_default();
     cx.update_global::<MetricsState, _>(|state, _| {
         state.settings = settings;
         state.revision = state.revision.wrapping_add(1);
     });
-    tracing::info!(exporter = %label, "ui: metrics exporter changed");
+    tracing::info!(change = %description, "ui: metrics settings changed");
     Ok(())
+}
+
+/// Enable or disable the built-in auto-discovery source.
+pub fn set_default_enabled(cx: &mut App, enabled: bool) -> Result<(), String> {
+    let mut settings = cx.global::<MetricsState>().settings().clone();
+    if !enabled && settings.exporters.is_empty() {
+        return Err("Add another exporter before disabling the default source.".to_string());
+    }
+    settings.default_enabled = enabled;
+    publish(
+        cx,
+        settings,
+        if enabled {
+            "default source enabled"
+        } else {
+            "default source disabled"
+        },
+    )
+}
+
+/// Validate and append an additional Prometheus-compatible exporter.
+pub fn add_exporter(cx: &mut App, raw: &str) -> Result<(), String> {
+    let exporter = normalize_exporter(raw)?;
+    let mut settings = cx.global::<MetricsState>().settings().clone();
+    if settings
+        .exporters
+        .iter()
+        .any(|existing| existing == &exporter)
+    {
+        return Err("This exporter is already configured.".to_string());
+    }
+    settings.exporters.push(exporter);
+    let description = format!(
+        "added exporter {}",
+        settings.exporters.last().cloned().unwrap_or_default()
+    );
+    publish(cx, settings, &description)
+}
+
+/// Remove an additional exporter by index.
+pub fn remove_exporter(cx: &mut App, index: usize) -> Result<(), String> {
+    let mut settings = cx.global::<MetricsState>().settings().clone();
+    if index >= settings.exporters.len() {
+        return Err("That exporter is no longer configured.".to_string());
+    }
+    let removed = settings.exporters.remove(index);
+    publish(cx, settings, &format!("removed exporter {removed}"))
 }
 
 impl MetricsSettings {
@@ -112,7 +235,7 @@ impl MetricsSettings {
                 tracing::warn!(
                     path = %path.display(),
                     %error,
-                    "ui: invalid metrics exporter file, using auto-discovery"
+                    "ui: invalid metrics settings file, using default auto-discovery"
                 );
                 Self::default()
             }),
@@ -135,7 +258,7 @@ impl MetricsSettings {
             tracing::warn!(
                 path = %path.display(),
                 %error,
-                "ui: failed to save metrics exporter"
+                "ui: failed to save metrics settings"
             );
         }
     }
@@ -149,11 +272,9 @@ pub struct MetricsSettingsView {
 
 impl MetricsSettingsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let exporter = cx.global::<MetricsState>().settings().exporter.clone();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://prometheus.example.com or monitoring/prometheus:9090")
-                .default_value(exporter)
         });
         Self {
             input,
@@ -162,11 +283,14 @@ impl MetricsSettingsView {
         }
     }
 
-    fn apply(&mut self, value: &str, cx: &mut Context<Self>) {
-        match set_exporter(cx, value) {
+    fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.input.read(cx).value().to_string();
+        match add_exporter(cx, &value) {
             Ok(()) => {
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
                 self.error = None;
-                self.notice = Some("Metrics exporter saved.".to_string());
+                self.notice = Some("Metrics exporter added.".to_string());
             }
             Err(error) => {
                 self.error = Some(error);
@@ -176,52 +300,124 @@ impl MetricsSettingsView {
         cx.notify();
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
-        let value = self.input.read(cx).value().to_string();
-        self.apply(&value, cx);
+    fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
+        match remove_exporter(cx, index) {
+            Ok(()) => {
+                self.error = None;
+                self.notice = Some("Metrics exporter removed.".to_string());
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
     }
 
-    fn use_auto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.apply("", cx);
+    fn toggle_default(&mut self, cx: &mut Context<Self>) {
+        let enabled = cx.global::<MetricsState>().settings().default_enabled;
+        match set_default_enabled(cx, !enabled) {
+            Ok(()) => {
+                self.error = None;
+                self.notice = Some(
+                    if !enabled {
+                        "Default source enabled."
+                    } else {
+                        "Default source disabled."
+                    }
+                    .to_string(),
+                );
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
     }
 }
 
 impl Render for MetricsSettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active, auto) = {
+        let (default_enabled, exporters, active) = {
             let state = cx.global::<MetricsState>();
             (
+                state.settings().default_enabled,
+                state.settings().exporters.clone(),
                 state.source_label(),
-                state.settings().exporter.trim().is_empty(),
             )
         };
         let view = cx.entity().clone();
-        let save_view = view.clone();
-        let auto_view = view.clone();
+        let add_view = view.clone();
+        let toggle_view = view.clone();
 
-        let save = Button::new("save-metrics-exporter")
-            .primary()
-            .small()
-            .label("Save")
-            .on_click(move |_, _, cx| {
-                save_view.update(cx, |this, cx| this.save(cx));
-            });
-        let auto = Button::new("auto-metrics-exporter")
+        let toggle = Button::new("toggle-default-metrics-source")
             .outline()
             .small()
-            .label("Use auto-discovery")
-            .disabled(auto)
-            .on_click(move |_, window, cx| {
-                auto_view.update(cx, |this, cx| this.use_auto(window, cx));
+            .label(if default_enabled {
+                "Disable default"
+            } else {
+                "Enable default"
+            })
+            .on_click(move |_, _, cx| {
+                toggle_view.update(cx, |this, cx| this.toggle_default(cx));
             });
+        let add = Button::new("add-metrics-exporter")
+            .primary()
+            .small()
+            .label("Add source")
+            .on_click(move |_, window, cx| {
+                add_view.update(cx, |this, cx| this.add(window, cx));
+            });
+
+        let exporter_count = exporters.len();
+        let mut additional = v_flex().gap_2();
+        if exporters.is_empty() {
+            additional = additional.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No additional sources configured."),
+            );
+        } else {
+            for (index, exporter) in exporters.into_iter().enumerate() {
+                let remove_view = view.clone();
+                additional = additional.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .px_2()
+                        .py_1()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_xs()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(exporter),
+                        )
+                        .child(
+                            Button::new(format!("remove-metrics-exporter-{index}"))
+                                .ghost()
+                                .small()
+                                .label("Remove")
+                                .on_click(move |_, _, cx| {
+                                    remove_view.update(cx, |this, cx| this.remove(index, cx));
+                                }),
+                        ),
+                );
+            }
+        }
 
         let mut status = v_flex().gap_1().child(
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(format!("Active source: {active}")),
+                .child(format!("Active sources: {active}")),
         );
         if let Some(error) = &self.error {
             status = status.child(
@@ -249,16 +445,58 @@ impl Render for MetricsSettingsView {
                     .whitespace_normal()
                     .text_color(cx.theme().muted_foreground)
                     .child(
-                        "The traffic graph queries a Prometheus-compatible API for Istio \
-                         metrics. Leave the field empty to discover Prometheus in the \
-                         cluster, enter an http(s) URL for an external exporter \
-                         (Thanos, Mimir, VictoriaMetrics), or use namespace/service:port \
-                         for an in-cluster service reached through the Kubernetes API \
-                         proxy.",
+                        "The traffic graph queries Prometheus-compatible APIs for Istio metrics. \
+                         The default source discovers in-cluster Prometheus automatically; add \
+                         http(s) URLs (Thanos, Mimir, VictoriaMetrics) or namespace/service:port \
+                         references to query additional exporters alongside it.",
                     ),
             )
-            .child(Input::new(&self.input).small().w_full())
-            .child(h_flex().gap_2().items_center().child(save).child(auto))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .p_3()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child("Default source · auto-discover in-cluster Prometheus"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if default_enabled {
+                                        cx.theme().success
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(if default_enabled {
+                                        "Enabled · prefers istio-system, then monitoring"
+                                    } else {
+                                        "Disabled"
+                                    }),
+                            ),
+                    )
+                    .child(toggle),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(format!("Additional sources ({exporter_count})")),
+                    )
+                    .child(additional)
+                    .child(Input::new(&self.input).small().w_full())
+                    .child(h_flex().gap_2().items_center().child(add)),
+            )
             .child(status)
     }
 }
@@ -268,20 +506,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_auto_discovery_to_an_empty_setting() {
-        let source = prometheus::parse_source("   ").expect("source");
-        assert_eq!(source, MetricsSource::Auto);
+    fn default_settings_enable_auto_discovery() {
+        let settings = MetricsSettings::default();
+        assert!(settings.default_enabled);
+        assert!(settings.exporters.is_empty());
     }
 
     #[test]
     fn settings_round_trip_through_json() {
         let settings = MetricsSettings {
-            exporter: "monitoring/prometheus:9090".to_string(),
+            default_enabled: false,
+            exporters: vec![
+                "monitoring/prometheus:9090".to_string(),
+                "https://metrics.example.com".to_string(),
+            ],
         };
         let encoded = serde_json::to_string(&settings).expect("serialize");
         let decoded: MetricsSettings = serde_json::from_str(&encoded).expect("parse");
         assert_eq!(decoded, settings);
         let empty: MetricsSettings = serde_json::from_str("{}").expect("empty settings");
-        assert_eq!(empty, MetricsSettings::default());
+        assert!(empty.default_enabled);
+        assert!(empty.exporters.is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_single_exporter() {
+        let decoded: MetricsSettings =
+            serde_json::from_str(r#"{"exporter":"monitoring/prometheus:9090"}"#)
+                .expect("legacy settings");
+        assert!(!decoded.default_enabled);
+        assert_eq!(decoded.exporters, vec!["monitoring/prometheus:9090"]);
+    }
+
+    #[test]
+    fn validates_additional_exporters() {
+        assert_eq!(
+            normalize_exporter("monitoring/prometheus:9090"),
+            Ok("monitoring/prometheus:9090".to_string())
+        );
+        assert_eq!(
+            normalize_exporter("https://metrics.example.com/"),
+            Ok("https://metrics.example.com".to_string())
+        );
+        assert!(normalize_exporter("").is_err());
+        assert!(normalize_exporter("not-a-source").is_err());
     }
 }

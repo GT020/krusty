@@ -55,6 +55,20 @@ impl MetricsSource {
             } => format!("{namespace}/{name}:{port}"),
         }
     }
+
+    /// Canonical settings representation for an explicitly configured source.
+    /// The auto-discovery source is represented by the default setting instead.
+    pub fn config_string(&self) -> String {
+        match self {
+            Self::Auto => String::new(),
+            Self::Url(url) => url.clone(),
+            Self::Service {
+                namespace,
+                name,
+                port,
+            } => format!("{namespace}/{name}:{port}"),
+        }
+    }
 }
 
 /// Parse the configured exporter string.
