@@ -4,10 +4,6 @@ pub mod kubeconfig;
 use std::time::Duration;
 
 use gpui_kit::{App, BorrowAppContext as _, Global};
-use k8s_openapi::api::authorization::v1::{
-    ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
-};
-use kube::api::{Api, PostParams};
 use kube::{Client, Config};
 use tokio::sync::watch;
 
@@ -50,7 +46,6 @@ pub struct ClusterState {
     reachable: Option<bool>,
     connection_error: Option<String>,
     namespaces: Vec<String>,
-    global_watch: bool,
     context_epoch: u64,
     namespace_cancel: Option<watch::Sender<bool>>,
     /// Kept alive for the app lifetime: the selector's handle on the shared
@@ -102,10 +97,6 @@ impl ClusterState {
 
     pub fn namespaces(&self) -> &[String] {
         &self.namespaces
-    }
-
-    pub fn global_watch(&self) -> bool {
-        self.global_watch
     }
 }
 
@@ -183,7 +174,6 @@ pub fn init(cx: &mut App) {
         reachable: None,
         connection_error: None,
         namespaces: Vec::new(),
-        global_watch: true,
         context_epoch: 0,
         namespace_cancel: None,
         namespace_subscription: None,
@@ -350,45 +340,6 @@ async fn build_client(
     Ok(client)
 }
 
-async fn probe_global_access(client: &Client, verb: &str) -> bool {
-    let review = SelfSubjectAccessReview {
-        spec: SelfSubjectAccessReviewSpec {
-            resource_attributes: Some(ResourceAttributes {
-                verb: Some(verb.to_string()),
-                resource: Some("*".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    let api: Api<SelfSubjectAccessReview> = Api::all(client.clone());
-    match api.create(&PostParams::default(), &review).await {
-        Ok(review) => {
-            let allowed = review_allows_watch(&review);
-            tracing::debug!(verb, allowed, "cluster: global capability probed");
-            allowed
-        }
-        Err(error) => {
-            tracing::warn!(verb, %error, "cluster: global capability probe failed, staying optimistic");
-            true
-        }
-    }
-}
-
-async fn probe_capabilities(client: &Client) -> bool {
-    probe_global_access(client, "watch").await
-}
-
-fn review_allows_watch(review: &SelfSubjectAccessReview) -> bool {
-    review
-        .status
-        .as_ref()
-        .map(|status| status.allowed)
-        .unwrap_or(false)
-}
-
 /// Build the client for `context` in the background and publish it when ready.
 /// The epoch bump resubscribes every resource view; namespace polling starts
 /// here too. Stale builds (superseded by a newer switch) are discarded.
@@ -403,29 +354,9 @@ fn spawn_client_build(cx: &mut App, context: ContextInfo) {
     };
     let context_id = context.id.clone();
     let started = std::time::Instant::now();
-    let probe_tokio = tokio.clone();
     let building = tokio.spawn(build_client(kubeconfig, context.source, store));
     cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
         let built = building.await;
-        let global_watch = match &built {
-            Ok(Ok(client)) => {
-                // The capability probe performs HTTP requests and must run on
-                // the cluster runtime, not on GPUI's executor: hyper's connect
-                // timeout needs the Tokio reactor.
-                let client = client.clone();
-                match probe_tokio
-                    .spawn(async move { probe_capabilities(&client).await })
-                    .await
-                {
-                    Ok(allowed) => allowed,
-                    Err(error) => {
-                        tracing::warn!(%error, "cluster: capability probe task failed");
-                        true
-                    }
-                }
-            }
-            _ => true,
-        };
         cx.update(|cx| {
             let state = cx.global::<ClusterState>();
             if state.active_id() != Some(context_id.as_str()) {
@@ -436,13 +367,11 @@ fn spawn_client_build(cx: &mut App, context: ContextInfo) {
                 Ok(Ok(client)) => {
                     tracing::info!(
                         context = %context_id,
-                        global_watch,
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         "cluster: client ready"
                     );
                     cx.update_global::<ClusterState, _>(|state, _| {
                         state.client = Some(client);
-                        state.global_watch = global_watch;
                         state.connection_error = None;
                         state.context_epoch = state.context_epoch.wrapping_add(1);
                     });
@@ -594,28 +523,6 @@ users:
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let client = runtime.block_on(build_client(None, contexts[0].source.clone(), store));
         assert!(client.is_ok());
-    }
-
-    #[test]
-    fn global_watch_review_requires_an_allowed_status() {
-        let mut review = SelfSubjectAccessReview::default();
-        assert!(!review_allows_watch(&review));
-
-        review.status = Some(
-            k8s_openapi::api::authorization::v1::SubjectAccessReviewStatus {
-                allowed: false,
-                ..Default::default()
-            },
-        );
-        assert!(!review_allows_watch(&review));
-
-        review.status = Some(
-            k8s_openapi::api::authorization::v1::SubjectAccessReviewStatus {
-                allowed: true,
-                ..Default::default()
-            },
-        );
-        assert!(review_allows_watch(&review));
     }
 
     #[test]

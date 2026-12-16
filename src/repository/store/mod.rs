@@ -6,8 +6,8 @@ mod record;
 mod view;
 
 pub use data::{StoreData, StoreSnapshot};
-pub(crate) use engine::KubeObjectStoreHandle;
-pub use plan::{ClusterCapabilities, StoreWatchPlan, watch_plan};
+pub(crate) use engine::{KubeObjectStoreHandle, ProbeCache};
+pub use plan::{StoreWatchPlan, watch_plan};
 pub use record::{KubeObjectRecord, StoredObject};
 pub use view::StoreView;
 
@@ -80,7 +80,6 @@ fn ensure_store(
     })?;
     let tokio = state.tokio();
     let epoch = state.context_epoch();
-    let global_watch = state.global_watch();
 
     let store = cx.update_global::<Repository, _>(|repository, _| {
         if let Some(entry) = repository.stores.get(&kind)
@@ -89,7 +88,8 @@ fn ensure_store(
             return Ok(entry.store.clone());
         }
 
-        let Some(store) = engine::spawn(kind, client, tokio.clone(), epoch, global_watch) else {
+        let probe_cache = repository.probe_cache.clone();
+        let Some(store) = engine::spawn(kind, client, tokio.clone(), epoch, probe_cache) else {
             return Err(format!("{} is not available in this build.", kind.label()));
         };
         repository.stores.insert(

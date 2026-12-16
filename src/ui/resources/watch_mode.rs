@@ -9,6 +9,7 @@ use crate::models::WatchMode;
 pub(crate) fn render(mode: WatchMode, cx: &App) -> AnyElement {
     let (color, label) = match mode {
         WatchMode::Watch => (cx.theme().success, "Live"),
+        WatchMode::Poll => (cx.theme().warning, "Polling"),
     };
 
     h_flex()

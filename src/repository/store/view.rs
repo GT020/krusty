@@ -328,6 +328,20 @@ mod tests {
         assert_eq!(snapshot.phase(), &SnapshotPhase::Ready);
     }
 
+    #[test]
+    fn poll_mode_propagates_to_the_view() {
+        let mut data = super::super::data::StoreData::new();
+        data.upsert(test_record("a", "ns-1", "uid-a", "1"));
+        let polling = data.snapshot(SnapshotPhase::Ready, WatchMode::Poll);
+
+        let mut view = view_for(NamespaceScope::All, &polling);
+        assert_eq!(view.snapshot().mode(), WatchMode::Poll);
+
+        let live = data.snapshot(SnapshotPhase::Ready, WatchMode::Watch);
+        let emitted = view.apply(&live).expect("mode change emits");
+        assert_eq!(emitted.mode(), WatchMode::Watch);
+    }
+
     fn test_record(
         name: &str,
         namespace: &str,

@@ -24,6 +24,8 @@ pub struct PodsViewModel {
     detail_cancel: Option<watch::Sender<bool>>,
     delete_error: Option<String>,
     epoch: u64,
+    #[allow(dead_code)] // held for its Drop side-effect: re-notifies on list updates
+    list_sub: gpui_kit::Subscription,
     #[allow(dead_code)] // held for its Drop side-effect: unsubscribes the table events
     table_sub: gpui_kit::Subscription,
     #[allow(dead_code)] // held for its Drop side-effect: cancels the GPUI observer
@@ -35,6 +37,7 @@ impl PodsViewModel {
         let epoch = cx.global::<ClusterState>().context_epoch();
         let list = cx.new(|cx| ResourceListViewModel::new(ResourceKind::Pods, scope, window, cx));
         let table = list.read(cx).table().clone();
+        let list_sub = cx.observe(&list, |_, _, cx| cx.notify());
         let table_sub = cx.subscribe(&table, |this, _, event: &TableEvent, cx| {
             if let TableEvent::SelectRow(row) = event {
                 this.open_row(*row, cx);
@@ -60,6 +63,7 @@ impl PodsViewModel {
             detail_cancel: None,
             delete_error: None,
             epoch,
+            list_sub,
             table_sub,
             cluster_sub,
         }

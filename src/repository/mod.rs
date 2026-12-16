@@ -28,6 +28,7 @@ pub(crate) struct StoreEntry {
 
 pub struct Repository {
     pub(crate) stores: HashMap<ResourceKind, StoreEntry>,
+    pub(crate) probe_cache: store::ProbeCache,
     pub(crate) terminal: terminal::TerminalSessionStore,
 }
 
@@ -36,6 +37,7 @@ impl Global for Repository {}
 pub fn init(cx: &mut App) {
     cx.set_global(Repository {
         stores: HashMap::new(),
+        probe_cache: store::ProbeCache::default(),
         terminal: terminal::TerminalSessionStore::default(),
     });
 }

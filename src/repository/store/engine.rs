@@ -1,10 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::TryStreamExt as _;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use k8s_openapi::api::authorization::v1::{
+    ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
+};
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::coordination::v1::Lease;
@@ -17,7 +20,7 @@ use k8s_openapi::api::networking::v1::{Ingress, NetworkPolicy};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRole, Role, RoleBinding};
 use k8s_openapi::api::storage::v1::StorageClass;
-use kube::api::{Api, DynamicObject, ListParams, WatchEvent, WatchParams};
+use kube::api::{Api, DynamicObject, ListParams, PostParams, WatchEvent, WatchParams};
 use kube::core::{ApiResource, GroupVersionKind, NamespaceResourceScope};
 use kube::{Client, Resource, ResourceExt};
 use serde::Serialize;
@@ -37,19 +40,35 @@ use crate::repository::store::mapping::{
     service_account_item, service_item, stateful_set_item, storage_class_item,
 };
 use crate::repository::store::{
-    ClusterCapabilities, KubeObjectRecord, StoreData, StoreSnapshot, StoreView, StoreWatchPlan,
-    watch_plan,
+    KubeObjectRecord, StoreData, StoreSnapshot, StoreView, StoreWatchPlan, watch_plan,
 };
 
 const EVENT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const WATCH_TIMEOUT_SECS: u32 = 280;
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
-const WATCH_DENIED_RETRY: Duration = Duration::from_secs(5);
+const BACKOFF_MAX: Duration = Duration::from_secs(60);
+const POLL_INTERVAL: Duration = Duration::from_secs(30);
+const POLLS_PER_WATCH_RETRY: u32 = 4;
 const STREAM_INITIAL_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_INITIAL_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 const STORE_ITEM_CAP: usize = 50_000;
 
 type ApiFactory<K> = Arc<dyn Fn(&Client, &NamespaceScope) -> Api<K> + Send + Sync>;
+
+/// Per-kind cluster-wide watch verdicts, cached per context epoch so revisiting
+/// a tab never re-probes and verdicts never leak across clusters.
+pub(crate) type ProbeCache = Arc<std::sync::Mutex<HashMap<(u64, ResourceKind), bool>>>;
+
+/// What a store needs to lazily probe cluster-wide watch permission for its
+/// kind: one SelfSubjectAccessReview on first use, then the cached verdict.
+#[derive(Clone)]
+pub(crate) struct WatchAccess {
+    kind: ResourceKind,
+    epoch: u64,
+    group: String,
+    resource: String,
+    cache: ProbeCache,
+}
 
 /// Handle used by the repository registry and by view subscriptions.
 pub(crate) struct KubeObjectStoreHandle {
@@ -157,6 +176,7 @@ enum StoreEvent {
     Remove(ObjectKey),
     Error(NamespaceScope, String),
     WatchError(NamespaceScope, String),
+    ModeChange(NamespaceScope, WatchMode),
 }
 
 struct StoreTask<K, F>
@@ -168,16 +188,19 @@ where
     tokio: tokio::runtime::Handle,
     epoch: u64,
     kind: ResourceKind,
-    global_watch: bool,
+    access: Option<WatchAccess>,
+    all_watch_denied: bool,
     data: StoreData,
     scopes: HashMap<NamespaceScope, usize>,
     plan: Option<StoreWatchPlan>,
     watches: Vec<watch::Sender<bool>>,
+    watch_modes: HashMap<NamespaceScope, WatchMode>,
     events: mpsc::UnboundedSender<StoreEvent>,
     event_rx: mpsc::UnboundedReceiver<StoreEvent>,
     command_rx: mpsc::UnboundedReceiver<Command>,
     snapshots: watch::Sender<Arc<StoreSnapshot>>,
     phase: SnapshotPhase,
+    mode: WatchMode,
     map: F,
     make_api: ApiFactory<K>,
 }
@@ -243,7 +266,16 @@ where
                 self.reconcile_watches();
             }
             Command::Refresh => {
-                let plan = self.plan.clone().unwrap_or_else(|| self.compute_plan());
+                // A manual refresh re-probes access and retries the
+                // cluster-wide watch: permissions may have been granted.
+                self.all_watch_denied = false;
+                if let Some(access) = &self.access
+                    && let Ok(mut cache) = access.cache.lock()
+                {
+                    cache.remove(&(self.epoch, self.kind));
+                }
+                let plan = self.compute_plan();
+                self.plan = Some(plan.clone());
                 self.restart_watches(plan);
             }
         }
@@ -302,6 +334,46 @@ where
                 // With data from the initial list, watch failures are
                 // transient: keep serving the cached rows and retry.
             }
+            StoreEvent::ModeChange(scope, mode) => {
+                self.watch_modes.insert(scope.clone(), mode);
+                if mode == WatchMode::Poll
+                    && matches!(scope, NamespaceScope::All)
+                    && !self.all_watch_denied
+                {
+                    // A denied cluster-wide watch must not break explicit
+                    // namespace views: fall back to watching just those.
+                    self.all_watch_denied = true;
+                    let plan = self.compute_plan();
+                    if self.plan.as_ref() != Some(&plan) {
+                        tracing::info!(
+                            kind = ?self.kind,
+                            "store: cluster-wide watch denied, using per-namespace watches"
+                        );
+                        self.plan = Some(plan.clone());
+                        self.restart_watches(plan);
+                        return;
+                    }
+                }
+                let polling = self
+                    .watch_modes
+                    .values()
+                    .filter(|mode| **mode == WatchMode::Poll)
+                    .count();
+                let aggregate = if polling > 0 && polling == self.watches.len() {
+                    WatchMode::Poll
+                } else {
+                    WatchMode::Watch
+                };
+                if aggregate != self.mode {
+                    self.mode = aggregate;
+                    tracing::info!(
+                        kind = ?self.kind,
+                        mode = ?aggregate,
+                        "store: watch mode changed"
+                    );
+                    self.flush(true);
+                }
+            }
         }
     }
 
@@ -323,22 +395,30 @@ where
     }
 
     fn compute_plan(&self) -> StoreWatchPlan {
-        let global = if !self.kind.is_namespaced() {
-            true
-        } else {
-            self.global_watch
-        };
-        watch_plan(
-            self.scopes.keys().cloned(),
-            &ClusterCapabilities {
-                global_watch: global,
-                accessible_namespaces: Vec::new(),
-            },
-        )
+        if self.all_watch_denied {
+            // Cluster-wide watch already failed: keep explicit namespace
+            // views live on their own watches instead of polling.
+            let explicit: Vec<String> = self
+                .scopes
+                .keys()
+                .flat_map(|scope| scope.namespaces().map(str::to_string))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !explicit.is_empty() {
+                return StoreWatchPlan::PerNamespace(explicit);
+            }
+        }
+        watch_plan(self.scopes.keys().cloned())
     }
 
     fn restart_watches(&mut self, plan: StoreWatchPlan) {
         self.stop_watches();
+        self.watch_modes.clear();
+        if self.mode != WatchMode::Watch {
+            self.mode = WatchMode::Watch;
+            self.flush(true);
+        }
 
         match plan {
             StoreWatchPlan::All => {
@@ -349,13 +429,6 @@ where
                     self.spawn_watch(NamespaceScope::One(namespace));
                 }
             }
-            StoreWatchPlan::UnavailableAll => {
-                self.phase = SnapshotPhase::Error(format!(
-                    "Cluster-wide {} watch is not permitted; select a namespace.",
-                    self.kind.label()
-                ));
-                self.flush(true);
-            }
         }
     }
 
@@ -365,8 +438,10 @@ where
         let client = self.client.clone();
         let map = self.map;
         let make_api = self.make_api.clone();
-        self.tokio
-            .spawn(run_watch(client, scope, events, cancel_rx, map, make_api));
+        let access = self.access.clone();
+        self.tokio.spawn(run_watch(
+            client, scope, events, cancel_rx, map, make_api, access,
+        ));
         self.watches.push(cancel);
     }
 
@@ -381,7 +456,7 @@ where
             return;
         }
 
-        let snapshot = Arc::new(self.data.snapshot(self.phase.clone(), WatchMode::Watch));
+        let snapshot = Arc::new(self.data.snapshot(self.phase.clone(), self.mode));
         tracing::trace!(
             epoch = self.epoch,
             kind = ?self.kind,
@@ -494,6 +569,7 @@ async fn run_watch<K, F>(
     mut cancel: watch::Receiver<bool>,
     map: F,
     make_api: ApiFactory<K>,
+    access: Option<WatchAccess>,
 ) where
     K: Resource
         + ResourceExt
@@ -511,6 +587,46 @@ async fn run_watch<K, F>(
     let mut resource_version = String::new();
     let mut need_list = true;
     let mut stream_initial_disabled = false;
+    let mut failures: u32 = 0;
+    let mut polling = false;
+    let mut reported_polling = false;
+    let mut poll_cycles: u32 = 0;
+
+    // Lazy per-kind probe: the first cluster-wide watch for a kind checks the
+    // permission once and caches the verdict. A denied kind skips the doomed
+    // watch entirely and polls instead.
+    if let Some(access) = &access
+        && matches!(scope, NamespaceScope::All)
+    {
+        let cached = access
+            .cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&(access.epoch, access.kind)).copied());
+        let allowed = match cached {
+            Some(allowed) => allowed,
+            None => {
+                let probed = tokio::select! {
+                    _ = cancel.changed() => return,
+                    result = probe_watch(&client, access) => result,
+                };
+                if let Some(allowed) = probed
+                    && let Ok(mut cache) = access.cache.lock()
+                {
+                    cache.insert((access.epoch, access.kind), allowed);
+                }
+                // A failed probe stays optimistic: try the watch anyway.
+                probed.unwrap_or(true)
+            }
+        };
+        if !allowed {
+            tracing::info!(?scope, kind = ?access.kind, "store: cluster-wide watch denied, polling");
+            polling = true;
+            stream_initial_disabled = true;
+            reported_polling = true;
+            let _ = events.send(StoreEvent::ModeChange(scope.clone(), WatchMode::Poll));
+        }
+    }
 
     loop {
         if need_list {
@@ -564,16 +680,57 @@ async fn run_watch<K, F>(
                     Err(error) => {
                         let message = format!("Could not list resources: {error}");
                         let _ = events.send(StoreEvent::Error(scope.clone(), message));
-                        if is_unrecoverable(&error) {
-                            return;
-                        }
-                        if !sleep_or_cancel(&mut cancel, RECONNECT_DELAY).await {
+                        failures = failures.saturating_add(1);
+                        // In polling mode the list itself is the poll; keep the
+                        // steady poll cadence instead of the retry backoff.
+                        let delay = if polling {
+                            POLL_INTERVAL
+                        } else {
+                            retry_delay(failures)
+                        };
+                        if !sleep_or_cancel(&mut cancel, delay).await {
                             return;
                         }
                         continue;
                     }
                 }
             }
+            failures = 0;
+        }
+
+        if polling {
+            // The watch is denied: keep the view fresh by re-listing and
+            // periodically probe whether a watch became possible.
+            if !sleep_or_cancel(&mut cancel, POLL_INTERVAL).await {
+                return;
+            }
+            poll_cycles += 1;
+            need_list = true;
+            if poll_cycles >= POLLS_PER_WATCH_RETRY {
+                poll_cycles = 0;
+                polling = false;
+                if let Some(access) = &access {
+                    // Re-probe rather than blindly retry a denied watch.
+                    let probed = tokio::select! {
+                        _ = cancel.changed() => return,
+                        result = probe_watch(&client, access) => result,
+                    };
+                    match probed {
+                        Some(true) => {
+                            if let Ok(mut cache) = access.cache.lock() {
+                                cache.insert((access.epoch, access.kind), true);
+                            }
+                            tracing::info!(?scope, "store: watch probe now allows, going live");
+                        }
+                        // Still denied: stay polling. `need_list` keeps the
+                        // re-list cadence going.
+                        Some(false) => polling = true,
+                        // Probe failed: give the watch itself a chance.
+                        None => {}
+                    }
+                }
+            }
+            continue;
         }
 
         let params = WatchParams::default().timeout(WATCH_TIMEOUT_SECS);
@@ -583,14 +740,29 @@ async fn run_watch<K, F>(
         };
 
         let mut stream = match watched {
-            Ok(stream) => Box::pin(stream),
+            Ok(stream) => {
+                failures = 0;
+                if reported_polling {
+                    reported_polling = false;
+                    let _ = events.send(StoreEvent::ModeChange(scope.clone(), WatchMode::Watch));
+                }
+                Box::pin(stream)
+            }
             Err(error) => {
                 let message = format!("Could not watch resources: {error}");
                 let _ = events.send(StoreEvent::WatchError(scope.clone(), message));
                 if is_unrecoverable(&error) {
-                    return;
+                    tracing::info!(?scope, "store: watch denied, falling back to polling");
+                    polling = true;
+                    poll_cycles = 0;
+                    if !reported_polling {
+                        reported_polling = true;
+                        let _ = events.send(StoreEvent::ModeChange(scope.clone(), WatchMode::Poll));
+                    }
+                    continue;
                 }
-                if !sleep_or_cancel(&mut cancel, WATCH_DENIED_RETRY).await {
+                failures = failures.saturating_add(1);
+                if !sleep_or_cancel(&mut cancel, retry_delay(failures)).await {
                     return;
                 }
                 continue;
@@ -598,6 +770,7 @@ async fn run_watch<K, F>(
         };
 
         let mut relist = false;
+        let mut denied = false;
         loop {
             let event = tokio::select! {
                 _ = cancel.changed() => return,
@@ -637,32 +810,50 @@ async fn run_watch<K, F>(
                         status.code == 410 || status.reason == "Expired" || status.reason == "Gone";
                     if relist {
                         tracing::debug!(code = status.code, "store: watch expired, relisting");
-                    } else if status.code == 403 || status.code == 404 {
-                        let message = format!("Watch error ({}): {}", status.code, status.message);
-                        let _ = events.send(StoreEvent::WatchError(scope.clone(), message));
-                        return;
                     } else {
                         let message = format!("Watch error ({}): {}", status.code, status.message);
                         let _ = events.send(StoreEvent::WatchError(scope.clone(), message));
+                        denied = status.code == 403 || status.code == 404;
                     }
                     break;
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    let _ = events.send(StoreEvent::WatchError(
-                        scope.clone(),
-                        format!("Watch stream failed: {error}"),
-                    ));
+                    let message = format!("Watch stream failed: {error}");
+                    let _ = events.send(StoreEvent::WatchError(scope.clone(), message));
+                    if is_unrecoverable(&error) {
+                        denied = true;
+                    } else {
+                        failures = failures.saturating_add(1);
+                    }
                     break;
                 }
             }
+        }
+
+        if denied {
+            // Permission and existence errors cannot be fixed by reconnecting.
+            // Poll instead so the view stays as fresh as RBAC allows.
+            tracing::info!(?scope, "store: watch denied, falling back to polling");
+            polling = true;
+            poll_cycles = 0;
+            if !reported_polling {
+                reported_polling = true;
+                let _ = events.send(StoreEvent::ModeChange(scope.clone(), WatchMode::Poll));
+            }
+            continue;
         }
 
         if relist {
             need_list = true;
         }
 
-        if !sleep_or_cancel(&mut cancel, RECONNECT_DELAY).await {
+        let delay = if failures == 0 {
+            RECONNECT_DELAY
+        } else {
+            retry_delay(failures)
+        };
+        if !sleep_or_cancel(&mut cancel, delay).await {
             return;
         }
     }
@@ -670,6 +861,54 @@ async fn run_watch<K, F>(
 
 fn is_unrecoverable(error: &kube::Error) -> bool {
     matches!(error, kube::Error::Api(response) if response.code == 403 || response.code == 404)
+}
+
+/// Ask the API server whether this identity may watch the kind cluster-wide.
+/// Returns `None` when the review itself fails: a failed probe must not block
+/// a watch that might work, and is not cached.
+async fn probe_watch(client: &Client, access: &WatchAccess) -> Option<bool> {
+    let review = SelfSubjectAccessReview {
+        spec: SelfSubjectAccessReviewSpec {
+            resource_attributes: Some(ResourceAttributes {
+                verb: Some("watch".to_string()),
+                group: Some(access.group.clone()),
+                resource: Some(access.resource.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let api: Api<SelfSubjectAccessReview> = Api::all(client.clone());
+    match api.create(&PostParams::default(), &review).await {
+        Ok(review) => Some(
+            review
+                .status
+                .as_ref()
+                .map(|status| status.allowed)
+                .unwrap_or(false),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "store: watch probe failed, staying optimistic");
+            None
+        }
+    }
+}
+
+/// Transient failures back off exponentially from `RECONNECT_DELAY` up to
+/// `BACKOFF_MAX`, with ±25% jitter so kinds failing together do not retry in
+/// lockstep. The wall clock provides the entropy, avoiding an RNG dependency.
+fn retry_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(7);
+    let base = (RECONNECT_DELAY * (1u32 << shift)).min(BACKOFF_MAX);
+    let base_millis = base.as_millis() as u64;
+    let spread = base_millis / 4 + 1;
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| u64::from(duration.subsec_nanos()))
+        .unwrap_or(0)
+        % (2 * spread);
+    Duration::from_millis(base_millis - spread + jitter).min(BACKOFF_MAX)
 }
 
 async fn sleep_or_cancel(cancel: &mut watch::Receiver<bool>, duration: Duration) -> bool {
@@ -686,15 +925,27 @@ pub(crate) fn spawn(
     client: Client,
     tokio: tokio::runtime::Handle,
     epoch: u64,
-    global_watch: bool,
+    probe_cache: ProbeCache,
 ) -> Option<Arc<KubeObjectStoreHandle>> {
+    // Only namespaced kinds can fall back to per-namespace watches, so only
+    // they probe cluster-wide watch permission.
+    let access = kind.is_namespaced().then(|| {
+        let resource = crate::repository::resources::detail::api_resource(kind);
+        WatchAccess {
+            kind,
+            epoch,
+            group: resource.group,
+            resource: resource.plural,
+            cache: probe_cache,
+        }
+    });
     match kind {
         ResourceKind::Pods => Some(spawn_typed(
             kind,
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             pod_item,
             namespaced_api::<Pod>,
         )),
@@ -703,7 +954,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             deployment_item,
             namespaced_api::<Deployment>,
         )),
@@ -712,7 +963,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             stateful_set_item,
             namespaced_api::<StatefulSet>,
         )),
@@ -721,7 +972,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             replica_set_item,
             namespaced_api::<ReplicaSet>,
         )),
@@ -730,7 +981,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             replication_controller_item,
             namespaced_api::<ReplicationController>,
         )),
@@ -739,7 +990,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             daemon_set_item,
             namespaced_api::<DaemonSet>,
         )),
@@ -748,7 +999,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             job_item,
             namespaced_api::<Job>,
         )),
@@ -757,7 +1008,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             cron_job_item,
             namespaced_api::<CronJob>,
         )),
@@ -766,7 +1017,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             horizontal_pod_autoscaler_item,
             namespaced_api::<HorizontalPodAutoscaler>,
         )),
@@ -775,7 +1026,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             pod_disruption_budget_item,
             namespaced_api::<PodDisruptionBudget>,
         )),
@@ -784,7 +1035,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             service_item,
             namespaced_api::<Service>,
         )),
@@ -793,7 +1044,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             ingress_item,
             namespaced_api::<Ingress>,
         )),
@@ -802,7 +1053,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             endpoints_item,
             namespaced_api::<Endpoints>,
         )),
@@ -811,7 +1062,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             endpoint_slice_item,
             namespaced_api::<EndpointSlice>,
         )),
@@ -820,7 +1071,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             network_policy_item,
             namespaced_api::<NetworkPolicy>,
         )),
@@ -829,7 +1080,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             pvc_item,
             namespaced_api::<PersistentVolumeClaim>,
         )),
@@ -838,7 +1089,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             storage_class_item,
             cluster_api::<StorageClass>,
         )),
@@ -847,7 +1098,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             config_map_item,
             namespaced_api::<ConfigMap>,
         )),
@@ -856,7 +1107,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             secret_item,
             namespaced_api::<Secret>,
         )),
@@ -865,7 +1116,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             service_account_item,
             namespaced_api::<ServiceAccount>,
         )),
@@ -874,7 +1125,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             pv_item,
             cluster_api::<PersistentVolume>,
         )),
@@ -883,7 +1134,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             namespace_item,
             cluster_api::<Namespace>,
         )),
@@ -892,7 +1143,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             node_item,
             cluster_api::<Node>,
         )),
@@ -901,7 +1152,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             lease_item,
             namespaced_api::<Lease>,
         )),
@@ -910,7 +1161,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             event_item,
             namespaced_api::<Event>,
         )),
@@ -919,7 +1170,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             cluster_role_item,
             cluster_api::<ClusterRole>,
         )),
@@ -928,7 +1179,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             role_item,
             namespaced_api::<Role>,
         )),
@@ -937,7 +1188,7 @@ pub(crate) fn spawn(
             client,
             tokio,
             epoch,
-            global_watch,
+            access.clone(),
             role_binding_item,
             namespaced_api::<RoleBinding>,
         )),
@@ -965,7 +1216,7 @@ pub(crate) fn spawn(
                 client,
                 tokio,
                 epoch,
-                global_watch,
+                access.clone(),
                 custom_item,
                 make_api,
             ))
@@ -991,7 +1242,7 @@ pub(crate) fn spawn(
                 client,
                 tokio,
                 epoch,
-                global_watch,
+                access.clone(),
                 move |object: &DynamicObject| istio_item(istio_kind, object),
                 make_api,
             ))
@@ -1005,7 +1256,7 @@ fn spawn_typed<K, F, M>(
     client: Client,
     tokio: tokio::runtime::Handle,
     epoch: u64,
-    global_watch: bool,
+    access: Option<WatchAccess>,
     map: F,
     make_api: M,
 ) -> Arc<KubeObjectStoreHandle>
@@ -1039,16 +1290,19 @@ where
         tokio: tokio.clone(),
         epoch,
         kind,
-        global_watch,
+        access,
+        all_watch_denied: false,
         data,
         scopes: HashMap::new(),
         plan: None,
         watches: Vec::new(),
+        watch_modes: HashMap::new(),
         events: events.clone(),
         event_rx,
         command_rx,
         snapshots,
         phase: SnapshotPhase::Loading,
+        mode: WatchMode::Watch,
         map,
         make_api: Arc::new(make_api),
     };
@@ -1089,6 +1343,73 @@ where
 mod tests {
     use super::*;
 
+    fn namespaces_task() -> (
+        StoreTask<Namespace, fn(&Namespace) -> Item>,
+        watch::Receiver<Arc<StoreSnapshot>>,
+    ) {
+        // Leaked so the runtime outlives the watch tasks the store spawns.
+        let runtime: &'static tokio::runtime::Runtime =
+            Box::leak(Box::new(tokio::runtime::Runtime::new().expect("runtime")));
+        let _guard = runtime.enter();
+        let config = kube::Config::new("http://127.0.0.1:1".parse().expect("uri"));
+        let client = Client::try_from(config).expect("client");
+        let mut data = StoreData::new();
+        let initial = Arc::new(data.snapshot(SnapshotPhase::Loading, WatchMode::Watch));
+        let (snapshots, snapshot_rx) = watch::channel(initial);
+        let (_commands, command_rx) = mpsc::unbounded_channel();
+        let (events, event_rx) = mpsc::unbounded_channel();
+        let make_api: ApiFactory<Namespace> = Arc::new(cluster_api::<Namespace>);
+        let task = StoreTask {
+            client,
+            tokio: runtime.handle().clone(),
+            epoch: 1,
+            kind: ResourceKind::Namespaces,
+            access: None,
+            all_watch_denied: false,
+            data,
+            scopes: HashMap::new(),
+            plan: None,
+            watches: Vec::new(),
+            watch_modes: HashMap::new(),
+            events,
+            event_rx,
+            command_rx,
+            snapshots,
+            phase: SnapshotPhase::Loading,
+            mode: WatchMode::Watch,
+            map: namespace_item as fn(&Namespace) -> Item,
+            make_api,
+        };
+        (task, snapshot_rx)
+    }
+
+    #[test]
+    fn denied_cluster_watch_marks_the_snapshot_polling() {
+        let (mut task, snapshot_rx) = namespaces_task();
+        task.handle_command(Command::Subscribe(NamespaceScope::All));
+        assert_eq!(task.watches.len(), 1);
+
+        task.handle_event(StoreEvent::ModeChange(NamespaceScope::All, WatchMode::Poll));
+
+        assert_eq!(snapshot_rx.borrow().mode(), WatchMode::Poll);
+    }
+
+    #[test]
+    fn denied_cluster_watch_falls_back_to_explicit_namespace_watches() {
+        let (mut task, _rx) = namespaces_task();
+        task.handle_command(Command::Subscribe(NamespaceScope::All));
+        task.handle_command(Command::Subscribe(NamespaceScope::One("ns-1".into())));
+        assert_eq!(task.plan, Some(StoreWatchPlan::All));
+
+        task.handle_event(StoreEvent::ModeChange(NamespaceScope::All, WatchMode::Poll));
+
+        assert_eq!(
+            task.plan,
+            Some(StoreWatchPlan::PerNamespace(vec!["ns-1".into()]))
+        );
+        assert_eq!(task.watches.len(), 1);
+    }
+
     #[test]
     fn only_the_initial_events_bookmark_ends_the_stream() {
         let mut annotations = BTreeMap::new();
@@ -1099,5 +1420,37 @@ mod tests {
 
         annotations.insert("k8s.io/initial-events-end".into(), "true".into());
         assert!(bookmark_ends_initial_events(&annotations));
+    }
+
+    #[test]
+    fn only_forbidden_and_missing_api_errors_are_unrecoverable() {
+        for code in [403, 404] {
+            let error = kube::Error::Api(Box::new(kube::core::Status {
+                code,
+                ..Default::default()
+            }));
+            assert!(is_unrecoverable(&error), "code {code}");
+        }
+
+        let transient = kube::Error::Api(Box::new(kube::core::Status {
+            code: 500,
+            ..Default::default()
+        }));
+        assert!(!is_unrecoverable(&transient));
+    }
+
+    #[test]
+    fn retry_delay_stays_within_its_bounds() {
+        let first = retry_delay(1);
+        assert!(
+            (Duration::from_millis(300)..=Duration::from_millis(700)).contains(&first),
+            "first retry was {first:?}"
+        );
+
+        for failures in [2, 8, 20, u32::MAX] {
+            let delay = retry_delay(failures);
+            assert!(delay >= Duration::from_millis(100), "failures {failures}");
+            assert!(delay <= BACKOFF_MAX, "failures {failures}: {delay:?}");
+        }
     }
 }
