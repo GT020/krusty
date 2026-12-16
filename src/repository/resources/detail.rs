@@ -336,7 +336,7 @@ fn api_for(client: &kube::Client, kind: ResourceKind, namespace: &str) -> Api<Dy
     }
 }
 
-fn api_resource(kind: ResourceKind) -> ApiResource {
+pub(crate) fn api_resource(kind: ResourceKind) -> ApiResource {
     let (group, version, kind_name, plural) = match kind {
         ResourceKind::Pods => ("", "v1", "Pod", "pods"),
         ResourceKind::Deployments => ("apps", "v1", "Deployment", "deployments"),

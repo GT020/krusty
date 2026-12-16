@@ -37,10 +37,13 @@ pub enum SnapshotPhase {
     Error(String),
 }
 
-/// The store always uses a live watch stream.
+/// How the store keeps its rows fresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WatchMode {
+    /// A live watch stream feeds the store.
     Watch,
+    /// Watch is not permitted; the store re-lists on a poll interval instead.
+    Poll,
 }
 
 impl ResourceSnapshot {

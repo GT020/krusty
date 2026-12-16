@@ -150,9 +150,8 @@ impl ResourceListViewModel {
                     model.apply_snapshot(snapshot);
                     cx.notify();
                 });
-            } else {
-                cx.notify();
             }
+            cx.notify();
         }
     }
 
@@ -203,6 +202,7 @@ impl ResourceListViewModel {
         let (cancel, mut cancel_rx) = watch::channel(());
         self.pump_cancel = Some(cancel);
         let model = self.model.downgrade();
+        let this = cx.entity().downgrade();
         let mut pump = subscription.clone();
         let refresh_interval = self.refresh_interval;
         cx.spawn(async move |_, cx: &mut gpui_kit::AsyncApp| {
@@ -232,6 +232,12 @@ impl ResourceListViewModel {
                     cx.notify();
                 });
                 if applied.is_err() {
+                    break;
+                }
+                // The header (phase, count, watch mode) renders from this
+                // view-model: notify it too, or store-only changes like a
+                // watch-mode switch never repaint it.
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
                     break;
                 }
             }

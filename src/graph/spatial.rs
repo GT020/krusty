@@ -6,21 +6,32 @@ use super::geometry::{Rect, Vec2};
 use super::layout::LayoutSnapshot;
 use super::model::{DetailLevel, EdgeId, GraphSnapshot, NodeId, NodeRole};
 
+type CellBounds = ((i32, i32), (i32, i32));
+
 #[derive(Clone, Debug, Default)]
 pub struct SpatialIndex {
     cell_size: f32,
     cells: BTreeMap<(i32, i32), Vec<NodeId>>,
+    cell_bounds: Option<CellBounds>,
 }
 
 impl SpatialIndex {
     pub fn build(nodes: &[(NodeId, Rect)], cell_size: f32) -> Self {
         let cell_size = cell_size.max(32.0);
         let mut cells: BTreeMap<(i32, i32), Vec<NodeId>> = BTreeMap::new();
+        let mut cell_bounds: Option<CellBounds> = None;
         for (id, rect) in nodes {
             let min_x = (rect.x / cell_size).floor() as i32;
             let max_x = (rect.right() / cell_size).floor() as i32;
             let min_y = (rect.y / cell_size).floor() as i32;
             let max_y = (rect.bottom() / cell_size).floor() as i32;
+            cell_bounds = Some(match cell_bounds {
+                Some(((bx0, by0), (bx1, by1))) => (
+                    (bx0.min(min_x), by0.min(min_y)),
+                    (bx1.max(max_x), by1.max(max_y)),
+                ),
+                None => ((min_x, min_y), (max_x, max_y)),
+            });
             for x in min_x..=max_x {
                 for y in min_y..=max_y {
                     let cell = cells.entry((x, y)).or_default();
@@ -30,18 +41,42 @@ impl SpatialIndex {
                 }
             }
         }
-        Self { cell_size, cells }
+        Self {
+            cell_size,
+            cells,
+            cell_bounds,
+        }
     }
 
     pub fn query(&self, area: Rect) -> Vec<NodeId> {
+        if self.cell_size <= 0.0
+            || !self.cell_size.is_finite()
+            || !area.x.is_finite()
+            || !area.y.is_finite()
+            || !area.width.is_finite()
+            || !area.height.is_finite()
+        {
+            return Vec::new();
+        }
+        let Some(((bound_min_x, bound_min_y), (bound_max_x, bound_max_y))) = self.cell_bounds
+        else {
+            return Vec::new();
+        };
         let mut result = Vec::new();
-        let min_x = (area.x / self.cell_size).floor() as i32;
-        let max_x = (area.right() / self.cell_size).floor() as i32;
-        let min_y = (area.y / self.cell_size).floor() as i32;
-        let max_y = (area.bottom() / self.cell_size).floor() as i32;
+        let min_x = ((area.x / self.cell_size).floor() as i64)
+            .clamp(bound_min_x as i64, bound_max_x as i64);
+        let max_x = ((area.right() / self.cell_size).floor() as i64)
+            .clamp(bound_min_x as i64, bound_max_x as i64);
+        let min_y = ((area.y / self.cell_size).floor() as i64)
+            .clamp(bound_min_y as i64, bound_max_y as i64);
+        let max_y = ((area.bottom() / self.cell_size).floor() as i64)
+            .clamp(bound_min_y as i64, bound_max_y as i64);
+        if min_x > max_x || min_y > max_y {
+            return result;
+        }
         for x in min_x..=max_x {
             for y in min_y..=max_y {
-                if let Some(cell) = self.cells.get(&(x, y)) {
+                if let Some(cell) = self.cells.get(&(x as i32, y as i32)) {
                     for id in cell {
                         if !result.contains(id) {
                             result.push(*id);
@@ -196,6 +231,34 @@ mod tests {
         assert_eq!(
             hit_test(&graph, &layout, Vec2::new(-500.0, -500.0), 1.0),
             None
+        );
+    }
+
+    #[test]
+    fn default_spatial_index_returns_no_candidates() {
+        let index = SpatialIndex::default();
+        assert!(
+            index
+                .query(Rect::new(-100.0, -100.0, 1000.0, 1000.0))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn spatial_query_is_bounded_for_huge_or_origin_rects() {
+        let graph = mock_snapshot(DetailLevel::Workload);
+        let layout = layout_graph(&graph);
+        assert!(
+            !layout
+                .spatial
+                .query(Rect::new(-1.0e9, -1.0e9, 2.0e9, 2.0e9))
+                .is_empty()
+        );
+        assert!(
+            !layout
+                .spatial
+                .query(Rect::new(0.0, 0.0, 1.0, 1.0))
+                .is_empty()
         );
     }
 
