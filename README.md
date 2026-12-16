@@ -59,15 +59,18 @@ For iterative development with automatic rebuilds and restarts:
 ### macOS via Homebrew
 
 The [Homebrew tap](https://github.com/GT020/homebrew-krusty) builds krusty from
-source on your Mac, so the resulting `.app` bundle is not quarantined by
-Gatekeeper:
+source on your Mac, which avoids Gatekeeper warnings for downloaded,
+unnotarized binaries:
 
 ```sh
-brew install GT020/krusty/krusty
+brew tap GT020/krusty
+brew install krusty
 open "$(brew --prefix krusty)/krusty.app"
 ```
 
-The `krusty` binary is also added to your `PATH`.
+The formula installs the `krusty` CLI binary in your `PATH` and a local
+`krusty.app` bundle with the app icon. To build the latest `main` branch instead
+of the latest release tag, use `brew install --HEAD krusty`.
 
 On Linux, install the font and windowing development packages before building.
 For Debian/Ubuntu:
