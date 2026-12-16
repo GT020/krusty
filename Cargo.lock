@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "krusty"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "dagre",
  "dirs 7.0.0",
