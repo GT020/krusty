@@ -1,8 +1,10 @@
 //! Istio mesh overview: control plane, ambient/sidecar data plane, and
 //! configuration health across every installed Istio API.
 
+use std::sync::Arc;
+
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -10,16 +12,23 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+    IntoElement, ListSizingBehavior, ParentElement as _, Render, Styled as _, Subscription,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
 use crate::cluster::ClusterState;
 use crate::models::SnapshotPhase;
-use crate::models::resources::istio::{IstioMeshStats, MeshComponent, MeshResourceCount};
+use crate::models::resources::istio::{
+    IstioMeshStats, MeshComponent, MeshNamespace, MeshResourceCount,
+};
 use crate::view_models::IstioOverviewViewModel;
+
+const NAMESPACE_ROW_HEIGHT: f32 = 36.;
+const NAMESPACE_MAX_VISIBLE_ROWS: usize = 12;
 
 pub struct IstioOverviewView {
     vm: Entity<IstioOverviewViewModel>,
+    namespace_scroll: UniformListScrollHandle,
     _vm_sub: Subscription,
     _cluster_sub: Subscription,
 }
@@ -31,6 +40,7 @@ impl IstioOverviewView {
         let cluster_subscription = cx.observe_global::<ClusterState>(|_, cx| cx.notify());
         Self {
             vm,
+            namespace_scroll: UniformListScrollHandle::new(),
             _vm_sub: subscription,
             _cluster_sub: cluster_subscription,
         }
@@ -102,7 +112,7 @@ impl Render for IstioOverviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (stats, error) = {
             let vm = self.vm.read(cx);
-            (vm.stats().clone(), vm.error().map(str::to_string))
+            (vm.stats_arc(), vm.error().map(str::to_string))
         };
         let header = self.header(&stats, cx);
 
@@ -130,7 +140,11 @@ impl Render for IstioOverviewView {
 
         body = body.child(metric_cards(&stats, cx));
         body = body.child(components_section(&stats, cx));
-        body = body.child(namespaces_section(&stats, cx));
+        body = body.child(namespaces_section(
+            stats.clone(),
+            &self.namespace_scroll,
+            cx,
+        ));
         body = body.child(resources_section(&stats.resources, cx));
 
         v_flex()
@@ -372,7 +386,11 @@ fn component_row(component: &MeshComponent, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn namespaces_section(stats: &IstioMeshStats, cx: &App) -> AnyElement {
+fn namespaces_section(
+    stats: Arc<IstioMeshStats>,
+    scroll_handle: &UniformListScrollHandle,
+    cx: &App,
+) -> AnyElement {
     let mut body = v_flex();
     if stats.namespaces.is_empty() {
         body = body.child(empty_row(
@@ -394,61 +412,83 @@ fn namespaces_section(stats: &IstioMeshStats, cx: &App) -> AnyElement {
                 .child(div().w(px(140.)).child("Revision"))
                 .into_any_element(),
         );
-        for namespace in &stats.namespaces {
-            let color = match namespace.mode {
-                "Ambient" => cx.theme().cyan,
-                "Sidecar" => cx.theme().magenta,
-                _ => cx.theme().muted_foreground,
-            };
-            body = body.child(
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_center()
-                    .px_2()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(namespace.name.clone()),
-                    )
-                    .child(div().w(px(110.)).text_color(color).child(namespace.mode))
-                    .child(
-                        div()
-                            .w(px(180.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if namespace.waypoint.is_empty() {
-                                "—".to_string()
-                            } else {
-                                namespace.waypoint.clone()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(140.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if namespace.revision.is_empty() {
-                                "—".to_string()
-                            } else {
-                                namespace.revision.clone()
-                            }),
-                    ),
-            );
-        }
+        let count = stats.namespaces.len();
+        let visible_rows = count.min(NAMESPACE_MAX_VISIBLE_ROWS);
+        let list_height = px(NAMESPACE_ROW_HEIGHT * visible_rows as f32);
+        let stats = stats.clone();
+        body = body.child(
+            div()
+                .relative()
+                .w_full()
+                .h(list_height)
+                .overflow_hidden()
+                .child(
+                    uniform_list("istio-namespaces", count, move |range, _window, cx| {
+                        range
+                            .map(|index| namespace_row(&stats.namespaces[index], cx))
+                            .collect::<Vec<_>>()
+                    })
+                    .track_scroll(scroll_handle)
+                    .size_full()
+                    .with_sizing_behavior(ListSizingBehavior::Auto),
+                )
+                .child(Scrollbar::vertical(scroll_handle).viewport_from_layout()),
+        );
     }
     GroupBox::new()
         .outline()
         .title("Namespace enrollment")
         .child(body)
+        .into_any_element()
+}
+
+fn namespace_row(namespace: &MeshNamespace, cx: &App) -> AnyElement {
+    let color = match namespace.mode {
+        "Ambient" => cx.theme().cyan,
+        "Sidecar" => cx.theme().magenta,
+        _ => cx.theme().muted_foreground,
+    };
+    h_flex()
+        .w_full()
+        .h(px(NAMESPACE_ROW_HEIGHT))
+        .gap_3()
+        .items_center()
+        .px_2()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(namespace.name.clone()),
+        )
+        .child(div().w(px(110.)).text_color(color).child(namespace.mode))
+        .child(
+            div()
+                .w(px(180.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(cx.theme().muted_foreground)
+                .child(if namespace.waypoint.is_empty() {
+                    "—".to_string()
+                } else {
+                    namespace.waypoint.clone()
+                }),
+        )
+        .child(
+            div()
+                .w(px(140.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(cx.theme().muted_foreground)
+                .child(if namespace.revision.is_empty() {
+                    "—".to_string()
+                } else {
+                    namespace.revision.clone()
+                }),
+        )
         .into_any_element()
 }
 

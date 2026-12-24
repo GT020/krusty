@@ -76,6 +76,28 @@ pub(crate) struct KubeObjectStoreHandle {
     snapshots: watch::Sender<Arc<StoreSnapshot>>,
 }
 
+/// Raw snapshot subscription for views that derive their own state and do not
+/// need the sorted/filtered `StoreView` item list rebuilt for them.
+pub(crate) struct SnapshotSubscription {
+    rx: watch::Receiver<Arc<StoreSnapshot>>,
+    refresh: Arc<dyn Fn() + Send + Sync>,
+    _lease: Arc<StoreLease>,
+}
+
+impl SnapshotSubscription {
+    pub(crate) fn snapshot(&self) -> Arc<StoreSnapshot> {
+        self.rx.borrow().clone()
+    }
+
+    pub(crate) fn subscribe_changes(&self) -> watch::Receiver<Arc<StoreSnapshot>> {
+        self.rx.clone()
+    }
+
+    pub(crate) fn refresh(&self) {
+        (self.refresh)();
+    }
+}
+
 impl KubeObjectStoreHandle {
     pub(crate) fn object(&self, key: &ObjectKey) -> Option<Arc<KubeObjectRecord>> {
         self.snapshots.borrow().object(key).cloned()
@@ -87,6 +109,28 @@ impl KubeObjectStoreHandle {
 
     pub(crate) fn current_snapshot(&self) -> Arc<StoreSnapshot> {
         self.snapshots.borrow().clone()
+    }
+
+    /// Subscribe to raw store snapshots without creating a `StoreView` or a
+    /// per-subscription filtering task.
+    pub(crate) fn subscribe_snapshot(&self, scope: NamespaceScope) -> SnapshotSubscription {
+        let _ = self.commands.send(Command::Subscribe(scope.clone()));
+        let rx = self.snapshots.subscribe();
+        let refresh_commands = self.commands.clone();
+        let refresh = Arc::new(move || {
+            let _ = refresh_commands.send(Command::Refresh);
+        });
+        let (cancel, _cancel_rx) = watch::channel(false);
+        let lease = Arc::new(StoreLease {
+            cancel,
+            commands: self.commands.clone(),
+            scope,
+        });
+        SnapshotSubscription {
+            rx,
+            refresh,
+            _lease: lease,
+        }
     }
 
     pub(crate) fn subscribe(

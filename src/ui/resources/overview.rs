@@ -1,10 +1,9 @@
 //! Cluster overview dashboard: health cards, node usage, and unhealthy pods.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -12,17 +11,20 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+    IntoElement, ListSizingBehavior, ParentElement as _, Render, Styled as _, Subscription,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 
 use crate::cluster::ClusterState;
-use crate::models::Item;
-use crate::models::resources::node::detail::NodeUsage;
 use crate::models::resources::overview::{ClusterOverviewStats, PodHealth};
-use crate::view_models::ClusterOverviewViewModel;
+use crate::view_models::{ClusterOverviewViewModel, OverviewNodeRow, OverviewPodIssueRow};
+
+const NODE_ROW_HEIGHT: f32 = 36.;
+const NODE_MAX_VISIBLE_ROWS: usize = 12;
 
 pub struct OverviewView {
     vm: Entity<ClusterOverviewViewModel>,
+    node_scroll: UniformListScrollHandle,
     _vm_sub: Subscription,
     _cluster_sub: Subscription,
 }
@@ -34,6 +36,7 @@ impl OverviewView {
         let cluster_subscription = cx.observe_global::<ClusterState>(|_, cx| cx.notify());
         Self {
             vm,
+            node_scroll: UniformListScrollHandle::new(),
             _vm_sub: subscription,
             _cluster_sub: cluster_subscription,
         }
@@ -96,15 +99,13 @@ impl OverviewView {
 
 impl Render for OverviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Clone cheap handles only: the VM already cached the derived pod
-        // preview, and node snapshots/metrics are `Arc`s.
-        let (stats, nodes, unhealthy, metrics, metrics_error) = {
+        // Clone cheap handles only: the VM derives stats and rows off-thread.
+        let (stats, nodes, unhealthy, metrics_error) = {
             let vm = self.vm.read(cx);
             (
-                vm.stats().clone(),
-                vm.node_snapshot(),
+                vm.stats_arc(),
+                vm.nodes(),
                 vm.unhealthy_pods(),
-                vm.metrics().clone(),
                 vm.metrics_error().map(str::to_string),
             )
         };
@@ -170,10 +171,9 @@ impl Render for OverviewView {
             .p_4()
             .child(cards)
             .child(node_section(
-                nodes.items(),
-                &stats,
-                metrics.as_ref(),
+                nodes,
                 metrics_error.as_deref(),
+                &self.node_scroll,
                 cx,
             ))
             .child(pod_section(&stats, &unhealthy, cx));
@@ -226,91 +226,37 @@ fn metric_card(
 }
 
 fn node_section(
-    nodes: &[Arc<Item>],
-    stats: &ClusterOverviewStats,
-    metrics: &BTreeMap<String, NodeUsage>,
+    nodes: Arc<[OverviewNodeRow]>,
     metrics_error: Option<&str>,
+    scroll_handle: &UniformListScrollHandle,
     cx: &App,
 ) -> AnyElement {
     let mut body = v_flex();
     body = body.child(node_header_row(cx));
     if nodes.is_empty() {
         body = body.child(empty_row("No nodes reported.", cx));
-    }
-    for node in nodes {
-        let ready = node.status == "ready";
-        let usage = metrics.get(&node.name);
-        let cpu = usage
-            .and_then(|usage| usage.cpu_used_millicores)
-            .map(cpu_label)
-            .unwrap_or_else(|| "—".to_string());
-        let memory = usage
-            .and_then(|usage| usage.memory_used_bytes)
-            .map(memory_label)
-            .unwrap_or_else(|| "—".to_string());
+    } else {
+        let count = nodes.len();
+        let visible_rows = count.min(NODE_MAX_VISIBLE_ROWS);
+        let list_height = px(NODE_ROW_HEIGHT * visible_rows as f32);
+        let rows = nodes;
         body = body.child(
-            h_flex()
-                .gap_3()
-                .items_center()
-                .px_2()
-                .py_2()
-                .border_t_1()
-                .border_color(cx.theme().border)
+            div()
+                .relative()
+                .w_full()
+                .h(list_height)
+                .overflow_hidden()
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(node.name.clone()),
+                    uniform_list("overview-nodes", count, move |range, _window, cx| {
+                        range
+                            .map(|index| node_row(&rows[index], cx))
+                            .collect::<Vec<_>>()
+                    })
+                    .track_scroll(scroll_handle)
+                    .size_full()
+                    .with_sizing_behavior(ListSizingBehavior::Auto),
                 )
-                .child(
-                    div()
-                        .w(px(86.))
-                        .text_color(if ready {
-                            cx.theme().success
-                        } else {
-                            cx.theme().danger
-                        })
-                        .child(if ready { "Ready" } else { "NotReady" }),
-                )
-                .child(
-                    div()
-                        .w(px(58.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(stats.pods_on(&node.name).to_string()),
-                )
-                .child(
-                    div()
-                        .w(px(96.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(cpu),
-                )
-                .child(
-                    div()
-                        .w(px(104.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(memory),
-                )
-                .child(
-                    div()
-                        .w(px(116.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(if node.version.is_empty() {
-                            "—".to_string()
-                        } else {
-                            node.version.clone()
-                        }),
-                )
-                .child(
-                    div()
-                        .w(px(58.))
-                        .text_right()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(node.age()),
-                ),
+                .child(Scrollbar::vertical(scroll_handle).viewport_from_layout()),
         );
     }
     if let Some(error) = metrics_error {
@@ -337,6 +283,73 @@ fn node_section(
         .into_any_element()
 }
 
+fn node_row(node: &OverviewNodeRow, cx: &App) -> AnyElement {
+    h_flex()
+        .w_full()
+        .h(px(NODE_ROW_HEIGHT))
+        .gap_3()
+        .items_center()
+        .px_2()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(node.name.clone()),
+        )
+        .child(
+            div()
+                .w(px(86.))
+                .text_color(if node.ready {
+                    cx.theme().success
+                } else {
+                    cx.theme().danger
+                })
+                .child(if node.ready { "Ready" } else { "NotReady" }),
+        )
+        .child(
+            div()
+                .w(px(58.))
+                .text_color(cx.theme().muted_foreground)
+                .child(node.pods.to_string()),
+        )
+        .child(
+            div()
+                .w(px(96.))
+                .text_color(cx.theme().muted_foreground)
+                .child(node.cpu.clone()),
+        )
+        .child(
+            div()
+                .w(px(104.))
+                .text_color(cx.theme().muted_foreground)
+                .child(node.memory.clone()),
+        )
+        .child(
+            div()
+                .w(px(116.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(cx.theme().muted_foreground)
+                .child(if node.version.is_empty() {
+                    "—".to_string()
+                } else {
+                    node.version.clone()
+                }),
+        )
+        .child(
+            div()
+                .w(px(58.))
+                .text_right()
+                .text_color(cx.theme().muted_foreground)
+                .child(node.age.clone()),
+        )
+        .into_any_element()
+}
+
 fn node_header_row(cx: &App) -> AnyElement {
     h_flex()
         .gap_3()
@@ -355,7 +368,11 @@ fn node_header_row(cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn pod_section(stats: &ClusterOverviewStats, unhealthy: &[Arc<Item>], cx: &App) -> AnyElement {
+fn pod_section(
+    stats: &ClusterOverviewStats,
+    unhealthy: &[OverviewPodIssueRow],
+    cx: &App,
+) -> AnyElement {
     let mut health = h_flex().gap_2().items_center();
     for (label, count, color) in [
         ("Running", stats.pods_running, cx.theme().success),
@@ -407,7 +424,7 @@ fn pod_section(stats: &ClusterOverviewStats, unhealthy: &[Arc<Item>], cx: &App) 
                 .child(div().w(px(56.)).text_right().child("Age")),
         );
         for pod in unhealthy {
-            let status = PodHealth::from_status(&pod.status);
+            let status = pod.status;
             body = body.child(
                 h_flex()
                     .gap_3()
@@ -454,7 +471,7 @@ fn pod_section(stats: &ClusterOverviewStats, unhealthy: &[Arc<Item>], cx: &App) 
                             .w(px(56.))
                             .text_right()
                             .text_color(cx.theme().muted_foreground)
-                            .child(pod.age()),
+                            .child(pod.age.clone()),
                     ),
             );
         }
@@ -516,24 +533,5 @@ fn status_color(status: PodHealth, cx: &App) -> Hsla {
         PodHealth::Running | PodHealth::Succeeded => cx.theme().success,
         PodHealth::Pending | PodHealth::Unknown => cx.theme().warning,
         PodHealth::Failed | PodHealth::CrashLoopBackOff => cx.theme().danger,
-    }
-}
-
-fn cpu_label(millicores: u64) -> String {
-    if millicores >= 1_000 {
-        format!("{:.1} cores", millicores as f64 / 1_000.0)
-    } else {
-        format!("{millicores}m")
-    }
-}
-
-fn memory_label(bytes: u64) -> String {
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    let bytes = bytes as f64;
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes / GIB)
-    } else {
-        format!("{:.0} MiB", bytes / MIB)
     }
 }

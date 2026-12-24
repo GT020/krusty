@@ -12,5 +12,5 @@ pub mod table;
 pub use generic::ResourceListViewModel;
 pub use istio::{IstioOverviewViewModel, IstioTrafficViewModel};
 pub use node::NodesViewModel;
-pub use overview::ClusterOverviewViewModel;
+pub use overview::{ClusterOverviewViewModel, OverviewNodeRow, OverviewPodIssueRow};
 pub use pod::PodsViewModel;

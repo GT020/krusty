@@ -6,7 +6,7 @@ mod record;
 mod view;
 
 pub use data::{StoreData, StoreSnapshot};
-pub(crate) use engine::{KubeObjectStoreHandle, ProbeCache};
+pub(crate) use engine::{KubeObjectStoreHandle, ProbeCache, SnapshotSubscription};
 pub use plan::{StoreWatchPlan, watch_plan};
 pub use record::{KubeObjectRecord, StoredObject};
 pub use view::StoreView;
@@ -34,6 +34,22 @@ pub(crate) fn subscribe(
         NamespaceScope::All
     };
     Ok(store.subscribe(scope, filter, &tokio))
+}
+
+/// Subscribe a view to raw store snapshots for `kind` without the list-view
+/// filtering and item rebuilding machinery.
+pub(crate) fn subscribe_snapshot(
+    cx: &mut App,
+    kind: ResourceKind,
+    scope: NamespaceScope,
+) -> Result<SnapshotSubscription, String> {
+    let (store, _tokio) = ensure_store(cx, kind)?;
+    let scope = if kind.is_namespaced() {
+        scope
+    } else {
+        NamespaceScope::All
+    };
+    Ok(store.subscribe_snapshot(scope))
 }
 
 /// Read a cached full object without creating a store or a network request.

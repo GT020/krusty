@@ -45,8 +45,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    Subscription, Window, div, px,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,12 +157,30 @@ impl WorkspacePane {
 
     fn element(&self) -> AnyElement {
         match self {
-            Self::Overview(view) => view.clone().into_any_element(),
-            Self::Istio(view) => view.clone().into_any_element(),
-            Self::IstioTraffic(view) => view.clone().into_any_element(),
-            Self::Pods(view) => view.clone().into_any_element(),
-            Self::Nodes(view) => view.clone().into_any_element(),
-            Self::List(view) => view.clone().into_any_element(),
+            Self::Overview(view) => view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            Self::Istio(view) => view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            Self::IstioTraffic(view) => view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            Self::Pods(view) => view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            Self::Nodes(view) => view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            Self::List(view) => view
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
         }
     }
 }
