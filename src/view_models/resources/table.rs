@@ -2,8 +2,8 @@
 
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Styled as _, Window,
-    div, px,
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Pixels, Styled as _,
+    Window, div, px,
 };
 
 use crate::models::resources::catalog::IstioKind;
@@ -370,11 +370,24 @@ fn columns(kind: ResourceKind) -> &'static [ColumnSpec] {
     }
 }
 
-fn table_columns(kind: ResourceKind) -> Vec<Column> {
-    columns(kind)
+fn table_columns(kind: ResourceKind, available_width: f32) -> Vec<Column> {
+    let specs = columns(kind);
+    let base_total: f32 = specs.iter().map(|spec| spec.width).sum();
+    // The table adds a 1px border on each side and a 12px trailing column.
+    let target = (available_width - 14.0).max(base_total);
+    let scale = target / base_total;
+    let mut allocated = 0.0;
+    specs
         .iter()
-        .map(|spec| {
-            let column = Column::new(spec.key, spec.label).width(px(spec.width));
+        .enumerate()
+        .map(|(index, spec)| {
+            let width = if index + 1 == specs.len() {
+                (target - allocated).max(spec.width)
+            } else {
+                (spec.width * scale).floor().max(spec.width)
+            };
+            allocated += width;
+            let column = Column::new(spec.key, spec.label).width(px(width));
             match spec.align {
                 Align::Left => column,
                 Align::Center => column.text_center(),
@@ -409,11 +422,26 @@ fn cell(item: &Item, key: &str) -> String {
 pub struct ResourceTable {
     model: Entity<ResourceModel>,
     kind: ResourceKind,
+    available_width: f32,
 }
 
 impl ResourceTable {
     pub fn new(model: Entity<ResourceModel>, kind: ResourceKind) -> Self {
-        Self { model, kind }
+        Self {
+            model,
+            kind,
+            available_width: 0.0,
+        }
+    }
+
+    /// Update the width available to the table, returning whether it changed.
+    pub fn set_available_width(&mut self, width: Pixels) -> bool {
+        let width = width.as_f32().max(0.0);
+        if (self.available_width - width).abs() < 0.5 {
+            return false;
+        }
+        self.available_width = width;
+        true
     }
 }
 
@@ -427,7 +455,7 @@ impl TableDelegate for ResourceTable {
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
-        table_columns(self.kind)
+        table_columns(self.kind, self.available_width)
             .get(col_ix)
             .cloned()
             .unwrap_or_else(|| Column::new("empty", ""))
@@ -485,5 +513,33 @@ impl ResourceTable {
         cx.new(|cx| {
             TableState::new(ResourceTable::new(table_model, kind), window, cx).row_selectable(true)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_fill_wide_tables() {
+        let columns = table_columns(ResourceKind::Pods, 1200.0);
+        let total: f32 = columns.iter().map(|column| column.width.as_f32()).sum();
+        assert!((total - 1186.0).abs() < 0.01, "columns span {total}");
+        assert!(columns.iter().all(|column| column.width >= px(80.0)));
+    }
+
+    #[test]
+    fn narrow_tables_keep_base_column_widths() {
+        let rendered = table_columns(ResourceKind::Pods, 600.0);
+        assert_eq!(
+            rendered
+                .iter()
+                .map(|column| column.width)
+                .collect::<Vec<_>>(),
+            super::columns(ResourceKind::Pods)
+                .iter()
+                .map(|spec| px(spec.width))
+                .collect::<Vec<_>>()
+        );
     }
 }

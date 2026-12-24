@@ -10,9 +10,7 @@ use gpui_kit::component::scroll::ScrollableMask;
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
-    h_resizable, resizable_panel,
-    table::DataTable,
-    v_resizable,
+    h_resizable, resizable_panel, v_resizable,
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, InteractiveElement as _, IntoElement,
@@ -20,6 +18,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
+use crate::ui::components::resource_table;
 use crate::ui::components::tabs;
 
 use crate::models::resources::pod::detail::PodDetailUpdate;
@@ -335,7 +334,7 @@ impl PodsView {
                     .min_h_0()
                     .px_4()
                     .py_3()
-                    .child(DataTable::new(&table)),
+                    .child(resource_table::render(&table)),
             )
             .into_any_element()
     }
@@ -348,9 +347,8 @@ impl PodsView {
 
         if !detail_state.is_open() {
             return v_flex()
-                .flex_1()
+                .size_full()
                 .min_w_0()
-                .h_full()
                 .child(list)
                 .into_any_element();
         }
@@ -372,9 +370,8 @@ impl PodsView {
 
         if !split {
             return v_flex()
-                .flex_1()
+                .size_full()
                 .min_w_0()
-                .h_full()
                 .child(detail)
                 .into_any_element();
         }

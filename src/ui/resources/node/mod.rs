@@ -3,13 +3,14 @@
 mod detail;
 
 use gpui_kit::base::v_flex;
-use gpui_kit::component::{h_resizable, resizable_panel, table::DataTable};
+use gpui_kit::component::{h_resizable, resizable_panel};
 use gpui_kit::{
     AppContext as _, Context, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
     Subscription, Window, div, px,
 };
 
 use crate::models::NamespaceScope;
+use crate::ui::components::resource_table;
 use crate::ui::resources::search_filter::{SearchFilter, SearchFilterEvent};
 use crate::view_models::resources::node::NodesViewModel;
 
@@ -110,7 +111,7 @@ impl NodesView {
                     .min_h_0()
                     .px_4()
                     .py_3()
-                    .child(DataTable::new(&table)),
+                    .child(resource_table::render(&table)),
             )
             .into_any_element()
     }
@@ -123,9 +124,8 @@ impl Render for NodesView {
 
         if !detail_state.is_open() {
             return v_flex()
-                .flex_1()
+                .size_full()
                 .min_w_0()
-                .h_full()
                 .child(list)
                 .into_any_element();
         }
@@ -145,9 +145,8 @@ impl Render for NodesView {
 
         if !split {
             return v_flex()
-                .flex_1()
+                .size_full()
                 .min_w_0()
-                .h_full()
                 .child(detail)
                 .into_any_element();
         }

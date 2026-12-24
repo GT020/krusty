@@ -174,9 +174,8 @@ impl Render for ResourceListView {
 
         if !detail_state.is_open() {
             return v_flex()
-                .flex_1()
+                .size_full()
                 .min_w_0()
-                .h_full()
                 .child(list)
                 .into_any_element();
         }
@@ -205,9 +204,8 @@ impl Render for ResourceListView {
 
         if !split {
             return v_flex()
-                .flex_1()
+                .size_full()
                 .min_w_0()
-                .h_full()
                 .child(detail)
                 .into_any_element();
         }

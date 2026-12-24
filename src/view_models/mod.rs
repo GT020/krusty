@@ -9,8 +9,8 @@ pub use resources::{
 };
 
 use crate::models::{Item, NamespaceScope, ResourceFilter, ResourceKind, SnapshotPhase, WatchMode};
-use gpui_kit::component::table::{DataTable, TableEvent};
-use gpui_kit::{App, AppContext as _, Context, Entity, IntoElement, Subscription, Window};
+use gpui_kit::component::table::TableEvent;
+use gpui_kit::{App, AppContext as _, Context, Entity, Subscription, Window};
 
 /// One open resource list, with a dedicated view for kinds that add
 /// detail-specific panels and a shared view for everything else.
@@ -154,10 +154,11 @@ impl ResourceViewModel {
     }
 
     pub fn render_table(&self, cx: &App) -> gpui_kit::AnyElement {
-        match self {
-            Self::Pods(vm) => DataTable::new(vm.read(cx).table()).into_any_element(),
-            Self::Nodes(vm) => DataTable::new(vm.read(cx).table()).into_any_element(),
-            Self::Generic(vm) => DataTable::new(vm.read(cx).table()).into_any_element(),
-        }
+        let table = match self {
+            Self::Pods(vm) => vm.read(cx).table(),
+            Self::Nodes(vm) => vm.read(cx).table(),
+            Self::Generic(vm) => vm.read(cx).table(),
+        };
+        crate::ui::components::resource_table::render(table)
     }
 }
