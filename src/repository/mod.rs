@@ -19,6 +19,8 @@ use tokio::sync::watch;
 
 use crate::models::{NamespaceScope, ResourceFilter, ResourceKind, ResourceSnapshot};
 
+pub(crate) use store::SnapshotSubscription;
+
 pub(crate) struct StoreEntry {
     pub epoch: u64,
     /// Held strongly for the cluster lifetime. The watch itself still stops
@@ -135,6 +137,16 @@ impl Subscription {
     pub fn refresh(&self) {
         (self.refresh)();
     }
+}
+
+/// Subscribe to raw store snapshots for a kind in a namespace scope. Unlike
+/// [`subscribe`], this does not create a `StoreView` or rebuild list rows.
+pub(crate) fn subscribe_snapshot(
+    cx: &mut App,
+    kind: ResourceKind,
+    scope: NamespaceScope,
+) -> Result<SnapshotSubscription, String> {
+    store::subscribe_snapshot(cx, kind, scope)
 }
 
 /// Subscribe to a kind in a namespace scope. Subscriptions with the same key

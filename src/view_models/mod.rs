@@ -5,7 +5,7 @@ pub mod shell;
 
 pub use resources::{
     ClusterOverviewViewModel, IstioOverviewViewModel, IstioTrafficViewModel, NodesViewModel,
-    PodsViewModel, ResourceListViewModel,
+    OverviewNodeRow, OverviewPodIssueRow, PodsViewModel, ResourceListViewModel,
 };
 
 use crate::models::{Item, NamespaceScope, ResourceFilter, ResourceKind, SnapshotPhase, WatchMode};

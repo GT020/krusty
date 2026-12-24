@@ -26,6 +26,7 @@ use crate::repository::store::StoreSnapshot;
 use crate::ui::settings::metrics::MetricsState;
 
 const GRAPH_REFRESH: Duration = Duration::from_secs(5);
+const STATS_DEBOUNCE: Duration = Duration::from_millis(100);
 
 pub struct IstioOverviewViewModel {
     active: Arc<AtomicBool>,
@@ -35,10 +36,12 @@ pub struct IstioOverviewViewModel {
     deployments: Option<Arc<StoreSnapshot>>,
     daemonsets: Option<Arc<StoreSnapshot>>,
     resources: BTreeMap<IstioKind, Arc<StoreSnapshot>>,
-    stats: IstioMeshStats,
+    stats: Arc<IstioMeshStats>,
     error: Option<String>,
-    subscriptions: Vec<repository::Subscription>,
+    subscriptions: Vec<repository::SnapshotSubscription>,
     pump_cancel: Option<watch::Sender<()>>,
+    recompute_cancel: Option<watch::Sender<()>>,
+    recompute_generation: u64,
     #[allow(dead_code)] // held for its Drop side-effect: unsubscribes the cluster observer
     cluster_sub: Subscription,
 }
@@ -87,18 +90,20 @@ impl IstioOverviewViewModel {
             deployments: None,
             daemonsets: None,
             resources: BTreeMap::new(),
-            stats: IstioMeshStats::default(),
+            stats: Arc::new(IstioMeshStats::default()),
             error: None,
             subscriptions: Vec::new(),
             pump_cancel: None,
+            recompute_cancel: None,
+            recompute_generation: 0,
             cluster_sub,
         };
         this.subscribe(cx);
         this
     }
 
-    pub fn stats(&self) -> &IstioMeshStats {
-        &self.stats
+    pub fn stats_arc(&self) -> Arc<IstioMeshStats> {
+        self.stats.clone()
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -152,7 +157,7 @@ impl IstioOverviewViewModel {
         for kind in IstioKind::ALL {
             self.subscribe_source(cx, SourceKind::Istio(kind), cancel_rx.clone());
         }
-        self.recompute();
+        self.schedule_recompute(cx);
         cx.notify();
     }
 
@@ -160,29 +165,27 @@ impl IstioOverviewViewModel {
         &mut self,
         cx: &mut Context<Self>,
         source: SourceKind,
-        mut cancel_rx: watch::Receiver<()>,
+        cancel_rx: watch::Receiver<()>,
     ) {
         let kind = source.resource_kind();
-        let subscription =
-            match repository::subscribe(cx, kind, NamespaceScope::All, ResourceFilter::default()) {
-                Ok(subscription) => subscription,
-                Err(error) => {
-                    if self.error.is_none() {
-                        self.error = Some(error);
-                    }
-                    return;
+        let subscription = match repository::subscribe_snapshot(cx, kind, NamespaceScope::All) {
+            Ok(subscription) => subscription,
+            Err(error) => {
+                if self.error.is_none() {
+                    self.error = Some(error);
                 }
-            };
-        let Some(mut receiver) = crate::repository::store::existing_store_snapshot(cx, kind) else {
-            return;
+                return;
+            }
         };
-        subscription.set_paused(!self.is_active());
-        if matches!(receiver.borrow().phase(), SnapshotPhase::Error(_)) {
+        let mut receiver = subscription.subscribe_changes();
+        let initial = subscription.snapshot();
+        if matches!(initial.phase(), SnapshotPhase::Error(_)) {
             subscription.refresh();
         }
-        self.set_source(source, receiver.borrow().clone());
+        self.set_source(source, initial, cx);
         self.subscriptions.push(subscription);
 
+        let mut cancel_rx = cancel_rx;
         cx.spawn(async move |this, cx| {
             loop {
                 tokio::select! {
@@ -195,8 +198,7 @@ impl IstioOverviewViewModel {
                 }
                 let snapshot = receiver.borrow_and_update().clone();
                 let applied = this.update(cx, |this, cx| {
-                    this.set_source(source, snapshot);
-                    cx.notify();
+                    this.set_source(source, snapshot, cx);
                 });
                 if applied.is_err() {
                     break;
@@ -206,12 +208,19 @@ impl IstioOverviewViewModel {
         .detach();
     }
 
-    fn set_source(&mut self, source: SourceKind, snapshot: Arc<StoreSnapshot>) {
+    fn set_source(
+        &mut self,
+        source: SourceKind,
+        snapshot: Arc<StoreSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut error_changed = false;
         if !matches!(source, SourceKind::Istio(_))
             && let SnapshotPhase::Error(message) = snapshot.phase()
             && self.error.is_none()
         {
             self.error = Some(message.clone());
+            error_changed = true;
         }
         match source {
             SourceKind::Pods => self.pods = Some(snapshot),
@@ -222,10 +231,81 @@ impl IstioOverviewViewModel {
                 self.resources.insert(kind, snapshot);
             }
         }
-        self.recompute();
+        self.schedule_recompute(cx);
+        if error_changed {
+            cx.notify();
+        }
     }
 
-    fn recompute(&mut self) {
+    fn schedule_recompute(&mut self, cx: &mut Context<Self>) {
+        self.recompute_generation = self.recompute_generation.wrapping_add(1);
+        let generation = self.recompute_generation;
+        if let Some(cancel) = self.recompute_cancel.take() {
+            let _ = cancel.send(());
+        }
+        let (cancel, mut cancel_rx) = watch::channel(());
+        self.recompute_cancel = Some(cancel);
+
+        let snapshots = OverviewSnapshots {
+            namespaces: self.namespaces.clone(),
+            pods: self.pods.clone(),
+            deployments: self.deployments.clone(),
+            daemonsets: self.daemonsets.clone(),
+            resources: self.resources.clone(),
+        };
+
+        cx.spawn(async move |this, cx| {
+            tokio::select! {
+                _ = cancel_rx.changed() => return,
+                _ = cx.background_executor().timer(STATS_DEBOUNCE) => {}
+            }
+            if !matches!(
+                this.update(cx, |this, _| this.recompute_generation == generation),
+                Ok(true)
+            ) {
+                return;
+            }
+            let stats = cx
+                .background_spawn(async move { snapshots.compute() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.recompute_generation != generation || *this.stats == stats {
+                    return;
+                }
+                this.stats = Arc::new(stats);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_recompute(&mut self) {
+        if let Some(cancel) = self.recompute_cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.recompute_generation = self.recompute_generation.wrapping_add(1);
+    }
+
+    fn cancel_pump(&mut self) {
+        if let Some(cancel) = self.pump_cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.cancel_recompute();
+        self.subscriptions.clear();
+    }
+}
+
+#[derive(Clone)]
+struct OverviewSnapshots {
+    pods: Option<Arc<StoreSnapshot>>,
+    namespaces: Option<Arc<StoreSnapshot>>,
+    deployments: Option<Arc<StoreSnapshot>>,
+    daemonsets: Option<Arc<StoreSnapshot>>,
+    resources: BTreeMap<IstioKind, Arc<StoreSnapshot>>,
+}
+
+impl OverviewSnapshots {
+    fn compute(&self) -> IstioMeshStats {
         let namespaces = typed_objects::<Namespace>(self.namespaces.as_ref());
         let pods = typed_objects::<Pod>(self.pods.as_ref());
         let deployments = typed_objects::<Deployment>(self.deployments.as_ref());
@@ -233,47 +313,39 @@ impl IstioOverviewViewModel {
         let resources = IstioKind::ALL
             .iter()
             .copied()
-            .map(|kind| self.resource_count(kind))
+            .map(|kind| resource_count(kind, self.resources.get(&kind)))
             .collect();
-        self.stats = istio::summarize(
+        istio::summarize(
             namespaces.iter().copied(),
             pods.iter().copied(),
             deployments.iter().copied(),
             daemonsets.iter().copied(),
             resources,
-        );
+        )
     }
+}
 
-    fn resource_count(&self, kind: IstioKind) -> MeshResourceCount {
-        let snapshot = self.resources.get(&kind);
-        let count = snapshot
-            .map(|snapshot| snapshot.objects().len())
-            .unwrap_or(0);
-        let invalid = snapshot
-            .map(|snapshot| {
-                snapshot
-                    .objects()
-                    .iter()
-                    .filter(|record| record.summary.status == "error")
-                    .count()
-            })
-            .unwrap_or(0);
-        let phase = snapshot
-            .map(|snapshot| snapshot.phase().clone())
-            .unwrap_or(SnapshotPhase::Loading);
-        MeshResourceCount {
-            kind,
-            count,
-            invalid,
-            phase,
-        }
-    }
-
-    fn cancel_pump(&mut self) {
-        if let Some(cancel) = self.pump_cancel.take() {
-            let _ = cancel.send(());
-        }
-        self.subscriptions.clear();
+fn resource_count(kind: IstioKind, snapshot: Option<&Arc<StoreSnapshot>>) -> MeshResourceCount {
+    let count = snapshot
+        .map(|snapshot| snapshot.objects().len())
+        .unwrap_or(0);
+    let invalid = snapshot
+        .map(|snapshot| {
+            snapshot
+                .objects()
+                .iter()
+                .filter(|record| record.summary.status == "error")
+                .count()
+        })
+        .unwrap_or(0);
+    let phase = snapshot
+        .map(|snapshot| snapshot.phase().clone())
+        .unwrap_or(SnapshotPhase::Loading);
+    MeshResourceCount {
+        kind,
+        count,
+        invalid,
+        phase,
     }
 }
 
